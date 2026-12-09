@@ -17,12 +17,15 @@
   <div id="error-banner" class="banner error" role="alert" hidden></div>
   <div id="image-warning" class="banner warning" role="status" hidden></div>
   <fieldset class="channel-controls" aria-describedby="channel-help"><legend>Image channels · hover &amp; pinned cell</legend><div class="channel-toggles">
+    <span class="toggle-row-label">Channels:</span>
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-DNA" checked><span class="swatch" data-channel="DNA" aria-hidden="true"></span>DNA</label>
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-ER" checked><span class="swatch" data-channel="ER" aria-hidden="true"></span>ER</label>
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-RNA" checked><span class="swatch" data-channel="RNA" aria-hidden="true"></span>RNA</label>
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-AGP" checked><span class="swatch" data-channel="AGP" aria-hidden="true"></span>AGP</label>
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-Mito" checked><span class="swatch" data-channel="Mito" aria-hidden="true"></span>Mito</label>
-    <label class="channel-toggle"><input type="checkbox" id="segmentation-toggle" checked><span class="swatch" data-channel="segmentation" aria-hidden="true"></span>Segmentation</label>
+  </div><div class="channel-toggles">
+    <span class="toggle-row-label">Segmentation:</span>
+    <label class="channel-toggle"><input type="checkbox" id="segmentation-toggle" checked aria-label="Show the traced nucleus-boundary segmentation outline">show</label>
   </div><p id="channel-help" class="microcopy">Choose any combination. Both images mix the selected grayscale channels live using these colors. Segmentation shows or hides the traced nucleus-boundary outline on both images.</p></fieldset>
   <div class="workspace">
     <section class="plot-panel" aria-label="UMAP explorer">
