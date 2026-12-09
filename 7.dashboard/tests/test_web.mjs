@@ -228,6 +228,7 @@ function fixture(report) {
   const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(([, id]) => [id, new Element(id === 'plot' ? 'canvas' : 'div')]));
   elements.get('report-data').textContent = typeof report === 'string' ? report : JSON.stringify(report);
   for (const channel of ['DNA', 'ER', 'RNA', 'AGP', 'Mito']) elements.get('channel-toggle-' + channel).checked = true;
+  elements.get('segmentation-toggle').checked = true;
   elements.get('image-warning').hidden = true;
   elements.get('error-banner').hidden = true;
   const document = {
@@ -315,6 +316,54 @@ test('the channel checkboxes drive both hover and pinned mixes', () => {
   assert.equal(f.imageRequests.at(-1).url, 'assets/crops/a.DNA.jpg');
   assert.match(f.elements.get('hover-preview-title').textContent, /DNA/);
   assert.equal(f.elements.get('crop-area').children.length, 2, 'the pinned/hover crop grid follows the same channel choice');
+});
+test('the segmentation toggle adds and removes the nucleus outline from the pinned mix', async () => {
+  const bundled = structuredClone(reportFixture);
+  bundled.images.status = 'bundled';
+  bundled.points[0].images = Object.fromEntries(['composite', 'DNA', 'ER', 'RNA', 'AGP', 'Mito'].map(channel => [channel, 'assets/crops/a.' + channel + '.jpg']));
+  bundled.points[0].nucleus_outline = { x: [10, 20, 20, 10, 10], y: [10, 10, 20, 20, 10] };
+  const f = fixture(bundled);
+  // Record every canvas context created for crop mixes, in creation order.
+  const canvasCalls = [];
+  const originalCreate = f.document.createElement;
+  f.document.createElement = tag => {
+    const node = originalCreate(tag);
+    if (tag === 'canvas') {
+      const calls = [];
+      canvasCalls.push(calls);
+      node.getContext = () => new Proxy({}, {
+        get: (target, key) => key in target ? target[key] : (...args) => { calls.push([key, ...args]); },
+        set: (target, key, value) => { target[key] = value; calls.push(['set:' + key, value]); return true; },
+      });
+    }
+    return node;
+  };
+  const api = app.mountDashboard(f.document, f.window);
+  const toggle = f.elements.get('segmentation-toggle');
+  assert.ok(toggle.checked, 'the outline is visible by default, matching the previous behavior');
+  // Only the finished mix canvas strokes the outline color; per-channel layer
+  // canvases never do, so outline strokes are an unambiguous render marker.
+  const outlineStrokes = () => canvasCalls.reduce((sum, calls) =>
+    sum + calls.filter(call => call[0] === 'set:strokeStyle' && call[1] === '#38e6ff').length, 0);
+  const settle = () => { for (const image of f.imageRequests) image.onload(); };
+  const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+  api.selectPoint('a');
+  settle();
+  await flush();
+  const enabledStrokes = outlineStrokes();
+  assert.ok(enabledStrokes >= 1, 'enabled: the pinned mix strokes the nucleus outline');
+  toggle.checked = false;
+  toggle.emit('change');
+  await flush();
+  assert.ok(outlineStrokes() === enabledStrokes, 'disabled: the re-rendered mix never strokes the outline');
+  toggle.checked = true;
+  toggle.emit('change');
+  await flush();
+  assert.ok(outlineStrokes() > enabledStrokes, 're-enabled: the outline is stroked again');
+  // A report without any outline data disables the toggle instead of faking imagery.
+  const without = fixture(reportFixture);
+  app.mountDashboard(without.document, without.window);
+  assert.equal(without.elements.get('segmentation-toggle').disabled, true, 'no outlined cells: the toggle is disabled');
 });
 test('hovering a different cell still floats a comparison preview while one is pinned', () => {
   const bundled = structuredClone(reportFixture);

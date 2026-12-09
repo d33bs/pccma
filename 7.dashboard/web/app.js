@@ -217,6 +217,7 @@
     const groups = [...new Set(points.map(point => point.group))];
     const number = value => Number.isFinite(value) ? value.toLocaleString('en-US') : 'Not recorded';
     const channels = CHANNELS;
+    const hasOutlines = points.some(point => point.nucleus_outline);
     const bundled = data.images?.status === 'bundled';
     $('catalog-download').hidden = data.catalog?.path !== 'data/pilot.duckdb';
     const palette = ['#73b9d7', '#eba16d', '#9dc88c', '#c6a0d8', '#e3859d', '#6ec8ba', '#d5c575', '#95a1e1', '#d7ad91', '#88b7a2', '#c2b6e8', '#d7a8bf', '#8cc8d1', '#b6c079'];
@@ -318,6 +319,8 @@
     const hoverPreview = $('hover-preview');
     const channelCheckbox = name => $('channel-toggle-' + name);
     function selectedChannels() { return channels.filter(name => channelCheckbox(name).checked); }
+    const segmentationToggle = $('segmentation-toggle');
+    const outlineEnabled = () => segmentationToggle.checked;
     // Bound decoded-image memory while reusing layers between hover and pin.
     const imageCache = new Map();
     function loadChannelImage(path) {
@@ -332,7 +335,8 @@
     }
     function mixDescriptor(point, chosen) {
       if (!chosen.length) return { type: 'none' };
-      return { type: 'mix', layers: chosen.map(name => ({ path: point.images?.[name], color: CHANNEL_TINT[name] })), outline: point.nucleus_outline };
+      const outline = outlineEnabled() ? point.nucleus_outline : undefined;
+      return { type: 'mix', layers: chosen.map(name => ({ path: point.images?.[name], color: CHANNEL_TINT[name] })), outline };
     }
     function channelLabel(chosen) {
       return chosen.length ? chosen.join(' + ') : 'No channel selected';
@@ -345,7 +349,7 @@
     }
     function updateHoverContent(point) {
       const chosen = selectedChannels();
-      const key = point.id + ':' + chosen.join(',');
+      const key = point.id + ':' + chosen.join(',') + ':' + outlineEnabled();
       if (key === hoverPreviewKey) return;
       hoverPreviewKey = key;
       const label = channelLabel(chosen);
@@ -369,7 +373,7 @@
       if (!state.hoveredId || state.hoveredId === state.selectedId) hideHoverPreview();
       const point = byId.get(state.selectedId ?? state.hoveredId);
       const chosen = selectedChannels();
-      const key = (point?.id ?? '') + ':' + chosen.join(',') + ':' + Boolean(state.selectedId);
+      const key = (point?.id ?? '') + ':' + chosen.join(',') + ':' + Boolean(state.selectedId) + ':' + outlineEnabled();
       if (!force && key === lastInspectorKey) return;
       lastInspectorKey = key;
       $('pin-status').textContent = state.selectedId ? 'Pinned' : 'Unpinned';
@@ -377,6 +381,7 @@
       $('unpin-cell').disabled = !state.selectedId;
       $('previous-cell').disabled = !visible.length; $('next-cell').disabled = !visible.length;
       for (const name of channels) channelCheckbox(name).disabled = !bundled;
+      segmentationToggle.disabled = !bundled || !hasOutlines;
       $('inspector-title').textContent = point ? point.line ?? 'Cell preview' : 'Point preview';
       $('inspector-hint').textContent = state.selectedId ? 'Pinned cell. Hover another point to compare it in the floating preview; use Previous / Next to browse visible cells.' : 'Hover a point to inspect its extracted cell crop. Click or tap to keep it here.';
       $('cell-id').textContent = point?.id ?? 'No cell selected';
@@ -445,12 +450,14 @@
     function reset() { view = { zoom: 1, panX: 0, panY: 0 }; draw(); }
     groupSelect.addEventListener('change', () => { reset(); dispatch({ type: 'group', value: groupSelect.value }); });
     $('color-select').addEventListener('change', () => dispatch({ type: 'color', value: $('color-select').value }));
+    const onImageControlsChange = () => {
+      renderInspector(true);
+      if (hoverPreviewKey !== null) updateHoverContent(byId.get(state.hoveredId));
+    };
     for (const name of channels) {
-      channelCheckbox(name).addEventListener('change', () => {
-        renderInspector(true);
-        if (hoverPreviewKey !== null) updateHoverContent(byId.get(state.hoveredId));
-      });
+      channelCheckbox(name).addEventListener('change', onImageControlsChange);
     }
+    segmentationToggle.addEventListener('change', onImageControlsChange);
     $('previous-cell').addEventListener('click', () => dispatch({ type: 'step', direction: -1 }));
     $('next-cell').addEventListener('click', () => dispatch({ type: 'step', direction: 1 }));
     $('unpin-cell').addEventListener('click', () => dispatch({ type: 'unpin' }));

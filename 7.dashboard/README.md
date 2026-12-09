@@ -43,7 +43,10 @@ any combination for **both** the hover preview and pinned image. Every selection
 including all five, is tinted and additively mixed from the original grayscale
 JPEGs in the browser; it does not switch to a precomputed composite. Color swatches
 show the fixed display mapping. Unchecking everything shows a clear placeholder.
-The inspector also shows the selected channels' individual grayscale crops.
+The inspector also shows the selected channels' individual grayscale crops. The
+**Segmentation** checkbox beside the channel checkboxes shows or hides the traced
+nucleus-boundary outline on both images; it is disabled for reports with no
+outline data.
 Pin one cell, then hover another to compare without replacing the pinned cell.
 The selection persists while switching groups or cells; no embedding is refitted.
 Click/tap to pin a cell in the detailed inspector. The inspector gives the
