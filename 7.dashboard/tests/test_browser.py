@@ -256,14 +256,16 @@ def test_real_plate_coordinates_all_groups_without_fake_image_requests(browser, 
     page.close()
 
 
-def test_header_shows_logo_top_right_with_content_summary(browser, origin, site):
+def test_header_shows_logo_top_left_with_content_summary(browser, origin, site):
     _, payload = site
     desktop = browser.new_page(viewport={"width": 1440, "height": 900})
     desktop.goto(origin + "/pccma/report/", wait_until="load")
     logo = desktop.locator(".brand-logo img")
     expect(logo).to_be_visible()
     box = logo.bounding_box()
-    assert box["x"] + box["width"] > 1440 - 60 and box["y"] < 120, box  # top right of the header
+    title = desktop.locator("h1").bounding_box()
+    assert box["x"] < 80 and box["y"] < 80, box  # top left of the header
+    assert box["x"] + box["width"] <= title["x"], (box, title)  # beside the title, so the plot stays high on short screens
     assert desktop.evaluate("""() => {
         const image = document.querySelector('.brand-logo img');
         return image.complete && image.naturalWidth > 0;
@@ -274,5 +276,8 @@ def test_header_shows_logo_top_right_with_content_summary(browser, origin, site)
     mobile = browser.new_page(viewport={"width": 390, "height": 844})
     mobile.goto(origin + "/pccma/report/", wait_until="load")
     expect(mobile.locator(".brand-logo img")).to_be_visible()
+    assert mobile.locator(".brand-logo img").bounding_box()["x"] < 40
+    assert (mobile.locator(".brand-logo img").bounding_box()["y"]
+            < mobile.locator("h1").bounding_box()["y"])  # stacked above the title on phones
     assert mobile.evaluate("document.documentElement.scrollWidth <= innerWidth")
     mobile.close()

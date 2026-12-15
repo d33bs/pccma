@@ -35,7 +35,7 @@ older embedded PNG examples.
 
 ## Use the page
 
-The header shows the PCCMA logo (top right, from `logo/`, inlined from
+The header shows the PCCMA logo (top left, from `logo/`, inlined from
 `web/pccma-logo.svg` so the page stays one file), a one-sentence summary of the
 content built from the report's own counts, and the plate ID and timepoint(s) in
 hours; the provenance
