@@ -264,7 +264,8 @@ def test_header_shows_logo_top_left_with_content_summary(browser, origin, site):
     expect(logo).to_be_visible()
     box = logo.bounding_box()
     title = desktop.locator("h1").bounding_box()
-    assert box["x"] < 80 and box["y"] < 80, box  # top left of the header
+    assert box["x"] < 80 and box["y"] < 130, box  # top left of the header, with the 30px top padding
+    assert box["y"] - desktop.locator(".page-header").bounding_box()["y"] >= 50, box  # padded down
     assert box["x"] + box["width"] <= title["x"], (box, title)  # beside the title, so the plot stays high on short screens
     assert desktop.evaluate("""() => {
         const image = document.querySelector('.brand-logo img');
