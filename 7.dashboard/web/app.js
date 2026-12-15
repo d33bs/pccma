@@ -104,6 +104,21 @@
       image.src = path;
     });
   }
+  // The packed JPEG uses blue for nucleus pixels and red for cell pixels.
+  // SVG filters isolate the two masks without reading local image pixels in JS.
+  function createSegmentationOverlay(document, size, outlines, path, center) {
+    const svg = (tag, attrs) => {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      return node;
+    };
+    const overlay = svg('svg', { class: 'segmentation-overlay', viewBox: `0 0 ${size} ${size}`, 'aria-hidden': 'true' });
+    for (const layer of outlines) {
+      overlay.append(svg('image', { href: path, width: size, height: size, filter: `url(#mask-${layer})` }));
+    }
+    if (center) overlay.append(svg('circle', { cx: center.x, cy: center.y, r: 3 }));
+    return overlay;
+  }
   // Tint and add grayscale JPEGs without pixel readback, so downloaded reports
   // also work via file://. All selections use the same display-only colors.
   function createChannelMixSlot(document, container, loadImage = path => loadImageElement(document, path)) {
@@ -126,8 +141,12 @@
       }
       status.textContent = 'Loading image…';
       container.replaceChildren(status);
-      Promise.all(layers.map(layer => loadImage(layer.path))).then(images => {
+      const mask = descriptor.mask;
+      const requests = layers.map(layer => loadImage(layer.path));
+      if (mask) requests.push(isSafeCropPath(mask.path) ? loadImage(mask.path) : null);
+      Promise.all(requests).then(images => {
         if (revision !== current) return;
+        const maskImage = mask ? images.pop() : null;
         const loaded = images.map((image, index) => image && { image, color: layers[index].color }).filter(Boolean);
         if (loaded.length !== layers.length) {
           status.textContent = 'Image could not be loaded for every selected channel. ' + description;
@@ -167,23 +186,22 @@
             ctx.drawImage(layer, 0, 0);
           }
         }
-        // From 5b.segmentation_outlines: a traced, crop-relative nucleus boundary, already in
-        // this canvas's own pixel space (the canvas is sized to the crop's native resolution
-        // above), so no scaling is needed. Dark halo first for contrast on any background color.
-        const outline = descriptor.outline;
-        if (outline && Array.isArray(outline.x) && outline.x.length > 1 && outline.x.length === outline.y.length) {
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.lineJoin = 'round';
-          ctx.beginPath();
-          ctx.moveTo(outline.x[0], outline.y[0]);
-          for (let index = 1; index < outline.x.length; index++) ctx.lineTo(outline.x[index], outline.y[index]);
-          ctx.closePath();
-          ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)'; ctx.stroke();
-          ctx.lineWidth = 1.3; ctx.strokeStyle = '#38e6ff'; ctx.stroke();
-        }
+        const maskDrawn = maskImage && maskImage.naturalWidth === size && maskImage.naturalHeight === size;
+        const outlines = maskDrawn ? mask.outlines : [];
+        const center = descriptor.center;
+        const visible = [...outlines.map(layer => ({ nuclei: 'nuclei outlines', cells: 'cell outlines' }[layer])),
+          ...(center ? ['nucleus center'] : [])];
+        const notes = [...visible, ...(mask && !maskDrawn ? ['segmentation image unavailable'] : [])];
         mix.setAttribute('role', 'img');
-        mix.setAttribute('aria-label', description);
-        container.replaceChildren(mix);
+        mix.setAttribute('aria-label', [description, ...notes].join(' · '));
+        if (visible.length) {
+          const frame = document.createElement('div');
+          frame.className = 'channel-mix';
+          frame.append(mix, createSegmentationOverlay(document, size, outlines, mask?.path, center));
+          container.replaceChildren(frame);
+        } else {
+          container.replaceChildren(mix);
+        }
       });
     };
   }
@@ -217,7 +235,17 @@
     const groups = [...new Set(points.map(point => point.group))];
     const number = value => Number.isFinite(value) ? value.toLocaleString('en-US') : 'Not recorded';
     const channels = CHANNELS;
-    const hasOutlines = points.some(point => point.nucleus_outline);
+    const segmentationLayers = ['nuclei', 'cells', 'center'];
+    function availableSegmentation(point) {
+      const available = [];
+      if (isSafeCropPath(point.images?.segmentation)) {
+        if (point.mask_status !== 'cells_only') available.push('nuclei');
+        if (point.mask_status !== 'nuclei_only') available.push('cells');
+      }
+      if (Number.isFinite(point.crop_center_x) && Number.isFinite(point.crop_center_y)) available.push('center');
+      return available;
+    }
+    const availableLayers = new Set(points.flatMap(availableSegmentation));
     const bundled = data.images?.status === 'bundled';
     $('catalog-download').hidden = data.catalog?.path !== 'data/pilot.duckdb';
     const palette = ['#73b9d7', '#eba16d', '#9dc88c', '#c6a0d8', '#e3859d', '#6ec8ba', '#d5c575', '#95a1e1', '#d7ad91', '#88b7a2', '#c2b6e8', '#d7a8bf', '#8cc8d1', '#b6c079'];
@@ -262,6 +290,11 @@
       ['Crop index', data.sources?.crop_index?.name], ['Crop-index SHA-256', data.sources?.crop_index?.sha256],
       ['QC membership', data.sources?.qc], ['Images', data.images?.status], ['Image details', data.images?.message],
     ]) metadataEntry(provenance, key, value);
+    if (data.sources?.segmentation_index) {
+      metadataEntry(provenance, 'Segmentation index', data.sources.segmentation_index.name);
+      metadataEntry(provenance, 'Segmentation index SHA-256', data.sources.segmentation_index.sha256);
+      metadataEntry(provenance, 'Cells with saved outline crops', `${number(data.summary?.mask_cells)} of ${number(points.length)}`);
+    }
 
     function renderLegend() {
       const allCategories = [...new Set(points.map(point => category(point, state.colorBy)))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -320,7 +353,9 @@
     const channelCheckbox = name => $('channel-toggle-' + name);
     function selectedChannels() { return channels.filter(name => channelCheckbox(name).checked); }
     const segmentationToggle = $('segmentation-toggle');
-    const outlineEnabled = () => segmentationToggle.checked;
+    const segmentationCheckbox = layer => $('segmentation-' + layer);
+    const selectedSegmentation = () => segmentationToggle.checked
+      ? segmentationLayers.filter(layer => availableLayers.has(layer) && segmentationCheckbox(layer).checked) : [];
     // Bound decoded-image memory while reusing layers between hover and pin.
     const imageCache = new Map();
     function loadChannelImage(path) {
@@ -333,10 +368,13 @@
       if (imageCache.size > 50) imageCache.delete(imageCache.keys().next().value);
       return pending;
     }
-    function mixDescriptor(point, chosen) {
+    function mixDescriptor(point, chosen, segmentation) {
       if (!chosen.length) return { type: 'none' };
-      const outline = outlineEnabled() ? point.nucleus_outline : undefined;
-      return { type: 'mix', layers: chosen.map(name => ({ path: point.images?.[name], color: CHANNEL_TINT[name] })), outline };
+      const visible = availableSegmentation(point).filter(layer => segmentation.includes(layer));
+      const outlines = visible.filter(layer => layer !== 'center');
+      const mask = outlines.length ? { path: point.images.segmentation, outlines } : null;
+      const center = visible.includes('center') ? { x: point.crop_center_x, y: point.crop_center_y } : null;
+      return { type: 'mix', layers: chosen.map(name => ({ path: point.images?.[name], color: CHANNEL_TINT[name] })), mask, center };
     }
     function channelLabel(chosen) {
       return chosen.length ? chosen.join(' + ') : 'No channel selected';
@@ -349,12 +387,13 @@
     }
     function updateHoverContent(point) {
       const chosen = selectedChannels();
-      const key = point.id + ':' + chosen.join(',') + ':' + outlineEnabled();
+      const segmentation = selectedSegmentation();
+      const key = point.id + ':' + chosen.join(',') + ':' + segmentation.join(',');
       if (key === hoverPreviewKey) return;
       hoverPreviewKey = key;
       const label = channelLabel(chosen);
       $('hover-preview-title').textContent = point.line + ' · ' + point.well + ' / ' + point.site + ' · ' + label;
-      updateHoverImage(mixDescriptor(point, chosen), label + ' crop · ' + point.id);
+      updateHoverImage(mixDescriptor(point, chosen, segmentation), label + ' crop · ' + point.id);
     }
     function showHoverPreview(point, event) {
       if (!point || !bundled || point.id === state.selectedId) { hideHoverPreview(); return; }
@@ -373,7 +412,8 @@
       if (!state.hoveredId || state.hoveredId === state.selectedId) hideHoverPreview();
       const point = byId.get(state.selectedId ?? state.hoveredId);
       const chosen = selectedChannels();
-      const key = (point?.id ?? '') + ':' + chosen.join(',') + ':' + Boolean(state.selectedId) + ':' + outlineEnabled();
+      const segmentation = selectedSegmentation();
+      const key = (point?.id ?? '') + ':' + chosen.join(',') + ':' + Boolean(state.selectedId) + ':' + segmentation.join(',');
       if (!force && key === lastInspectorKey) return;
       lastInspectorKey = key;
       $('pin-status').textContent = state.selectedId ? 'Pinned' : 'Unpinned';
@@ -381,7 +421,10 @@
       $('unpin-cell').disabled = !state.selectedId;
       $('previous-cell').disabled = !visible.length; $('next-cell').disabled = !visible.length;
       for (const name of channels) channelCheckbox(name).disabled = !bundled;
-      segmentationToggle.disabled = !bundled || !hasOutlines;
+      segmentationToggle.disabled = !bundled || availableLayers.size === 0;
+      for (const layer of segmentationLayers) {
+        segmentationCheckbox(layer).disabled = !bundled || !segmentationToggle.checked || !availableLayers.has(layer);
+      }
       $('inspector-title').textContent = point ? point.line ?? 'Cell preview' : 'Point preview';
       $('inspector-hint').textContent = state.selectedId ? 'Pinned cell. Hover another point to compare it in the floating preview; use Previous / Next to browse visible cells.' : 'Hover a point to inspect its extracted cell crop. Click or tap to keep it here.';
       $('cell-id').textContent = point?.id ?? 'No cell selected';
@@ -397,6 +440,11 @@
         ['Cluster', point.cluster], ['UMAP (1, 2)', point.x.toFixed(3) + ', ' + point.y.toFixed(3)],
         ['Nucleus center (x, y)', point.cx == null || point.cy == null ? null : String(point.cx) + ', ' + String(point.cy)],
       ]) metadataEntry($('cell-metadata'), label, value);
+      if (point.mask_status) {
+        const maskLabels = { both: 'Nucleus and cell outlines', nuclei_only: 'Nucleus outlines only',
+          cells_only: 'Cell outlines only', missing_source: 'No saved outlines for this field' };
+        metadataEntry($('cell-metadata'), 'Segmentation data', maskLabels[point.mask_status]);
+      }
       if (!bundled) {
         $('crop-area').append(element('p', 'Crops unavailable. This diagnostic report contains cell coordinates and metadata only; no real images have been loaded.', 'crop-placeholder'));
         return;
@@ -406,7 +454,7 @@
       const mainCaption = element('figcaption', chosen.length ? 'Live mix · ' + label : 'No channels selected');
       const mainFrame = element('div', undefined, 'image-frame');
       mainFigure.append(mainCaption, mainFrame); $('crop-area').append(mainFigure);
-      createChannelMixSlot(document, mainFrame, loadChannelImage)(mixDescriptor(point, chosen), label + ' crop · ' + point.id);
+      createChannelMixSlot(document, mainFrame, loadChannelImage)(mixDescriptor(point, chosen, segmentation), label + ' crop · ' + point.id);
       for (const channel of chosen) {
         const figure = element('figure', undefined, 'crop-figure');
         const caption = element('figcaption', channel);
@@ -458,6 +506,7 @@
       channelCheckbox(name).addEventListener('change', onImageControlsChange);
     }
     segmentationToggle.addEventListener('change', onImageControlsChange);
+    for (const layer of segmentationLayers) segmentationCheckbox(layer).addEventListener('change', onImageControlsChange);
     $('previous-cell').addEventListener('click', () => dispatch({ type: 'step', direction: -1 }));
     $('next-cell').addEventListener('click', () => dispatch({ type: 'step', direction: 1 }));
     $('unpin-cell').addEventListener('click', () => dispatch({ type: 'unpin' }));

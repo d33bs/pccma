@@ -23,10 +23,28 @@
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-RNA" checked><span class="swatch" data-channel="RNA" aria-hidden="true"></span>RNA</label>
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-AGP" checked><span class="swatch" data-channel="AGP" aria-hidden="true"></span>AGP</label>
     <label class="channel-toggle"><input type="checkbox" id="channel-toggle-Mito" checked><span class="swatch" data-channel="Mito" aria-hidden="true"></span>Mito</label>
-  </div><div class="channel-toggles">
-    <span class="toggle-row-label">Segmentation:</span>
-    <label class="channel-toggle"><input type="checkbox" id="segmentation-toggle" checked aria-label="Show the traced nucleus-boundary segmentation outline">show</label>
-  </div><p id="channel-help" class="microcopy">Choose any combination. Both images mix the selected grayscale channels live using these colors. Segmentation shows or hides the traced nucleus-boundary outline on both images.</p></fieldset>
+  </div>
+  <div class="channel-toggles" role="group" aria-labelledby="segmentation-label">
+    <span id="segmentation-label" class="toggle-row-label">Segmentation:</span>
+    <label class="channel-toggle"><input type="checkbox" id="segmentation-toggle" checked aria-label="Show selected segmentation layers">show</label>
+    <label class="channel-toggle"><input type="checkbox" id="segmentation-nuclei" checked><span class="swatch" data-segmentation="nuclei" aria-hidden="true"></span>Nuclei outlines</label>
+    <label class="channel-toggle"><input type="checkbox" id="segmentation-cells" checked><span class="swatch" data-segmentation="cells" aria-hidden="true"></span>Cell outlines</label>
+    <label class="channel-toggle"><input type="checkbox" id="segmentation-center" checked><span class="swatch" data-segmentation="center" aria-hidden="true"></span>Nucleus center</label>
+  </div><p id="channel-help" class="microcopy">These settings apply to the hover and pinned images. The red dot marks the selected nucleus center; the outlines show all objects in the crop.</p></fieldset>
+  <svg class="segmentation-definitions" width="0" height="0" aria-hidden="true">
+    <defs>
+      <filter id="mask-nuclei" color-interpolation-filters="sRGB">
+        <feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 1 0 0"/>
+        <feComponentTransfer result="coverage"><feFuncA type="linear" slope="255" intercept="-180"/></feComponentTransfer>
+        <feFlood flood-color="#38e6ff"/><feComposite in2="coverage" operator="in"/>
+      </filter>
+      <filter id="mask-cells" color-interpolation-filters="sRGB">
+        <feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  1 0 0 0 0"/>
+        <feComponentTransfer result="coverage"><feFuncA type="linear" slope="255" intercept="-180"/></feComponentTransfer>
+        <feFlood flood-color="#ff9130"/><feComposite in2="coverage" operator="in"/>
+      </filter>
+    </defs>
+  </svg>
   <div class="workspace">
     <section class="plot-panel" aria-label="UMAP explorer">
       <div class="toolbar">

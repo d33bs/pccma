@@ -62,6 +62,41 @@ separate deployment job receives `pages: write` and `id-token: write`. Action
 revisions are pinned to verified commit SHAs. No generated image tree, database
 or archive should be committed to Git.
 
+## Rebuild with saved CellProfiler masks
+
+The pinned v3 archive contains saved mask JPEGs for all 6,500 plotted cells.
+The older v2 archive contains legacy polygons, which the viewer no longer draws.
+To prepare a replacement snapshot,
+start from the full crop index from `5a.object_image_crops` (the public projection
+omits the original crop boxes) and the saved `NucleiOutlines_*.tiff` and
+`CellsOutlines_*.tiff` under `<outlines-root>/<plate>_<cell_line>/`:
+
+```bash
+PYTHONPATH=utils uv run --project environments/preprocessing --locked python \
+  5b.segmentation_outlines/build_mask_crops.py \
+  --crop-index "$FULL_CROP_INDEX" --outlines "$OUTLINES_ROOT" \
+  --plate BR00150695 --output "$NEW_MASK_WAREHOUSE"
+```
+
+This writes `segmentation_index.parquet`, a `crops/` tree of aligned RGB JPEGs,
+and `jpg-sha256.txt.gz` for those JPEGs into a fresh directory. It crops the
+saved boundary pixels, including neighboring and clipped boundaries, without
+filling, tracing or inferring instances. The index records source TIFF hashes,
+mask availability and the measured nucleus center relative to the crop origin.
+The JPEGs are display derivatives, not lossless or instance-labeled masks.
+
+In a new working warehouse, combine the original `crops/` tree and the mask
+`crops/` tree without changing the files or replacing the originals. Concatenate
+the two gzip hash manifests byte-for-byte into `warehouse/jpg-sha256.txt.gz`
+(gzip readers handle concatenated members). Run `pages.py package` with the
+combined warehouse, that hash list and the new `segmentation_index.parquet`.
+The package includes the six base JPEGs per plotted cell and at most one mask
+JPEG where available. Review `summary.mask_cells` against `summary.umap_cells`
+before publishing; missing TIFFs are recorded, not replaced with guessed masks.
+Stage and build locally with the new descriptor before publishing a new release
+and updating `pilot-source.json`. Do not point the live site at a partial local
+preview by accident.
+
 ## One-time maintainer setup before merging
 
 ### 1. Publish the immutable input asset

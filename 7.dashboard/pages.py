@@ -31,9 +31,7 @@ import build_report as report
 INPUTS = {
     "umap": "inputs/single_cell_umap_coordinates_by_cancer_group.parquet",
     "crop_index": "inputs/crops_index.parquet",
-    # From 5b.segmentation_outlines's published index (OBJECT_KEY + Nuclei status/X/Y only;
-    # see build_report.py's SEGMENTATION_* columns). Required, like umap/crop_index, so every
-    # pinned archive guarantees outline coverage for its own plotted cells.
+    # Legacy polygon index or saved mask JPEG index with one row per plotted cell.
     "segmentation_index": "inputs/segmentation_index.parquet",
     "warehouse": "warehouse",
     "source_hashes": "warehouse/jpg-sha256.txt.gz",
@@ -97,9 +95,9 @@ def load_config(path):
     _keys(config["expected"], {"cells", "assets"}, "expected")
     expected = config["expected"]
     if (any(type(expected[k]) is not int or expected[k] <= 0 for k in expected)
-            or expected["assets"] != expected["cells"] * len(report.CHANNELS)
+            or not expected["cells"] * len(report.CHANNELS) <= expected["assets"] <= expected["cells"] * (len(report.CHANNELS) + 1)
             or expected["assets"] + len(REQUIRED_FILES) > MAX_MEMBERS):
-        raise ValueError("Expected counts must describe six unique assets per cell within member budget")
+        raise ValueError("Expected counts must describe six base assets per cell and at most one mask JPEG per cell within member budget")
     return config
 
 
@@ -170,10 +168,10 @@ def _member_name(name):
 def _selection(umap, crop_index, segmentation_index, warehouse, *, plate, run_id):
     payload = report.prepare_data(pd.read_parquet(umap), pd.read_parquet(crop_index),
                                   plate=plate, run_id=run_id,
-                                  segmentation=pd.read_parquet(segmentation_index))
+                                  segmentation=report.read_segmentation(segmentation_index))
     selected = {}
     for point in payload["points"]:
-        if set(point["images"]) != set(report.CHANNELS):
+        if not set(report.CHANNELS).issubset(point["images"]):
             raise ValueError("Incomplete selected channels")
         for url in point["images"].values():
             relative = report.relative_crop_path(unquote(url.removeprefix("assets/")))
@@ -343,8 +341,7 @@ def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, p
             "umap": common + ["cancer_group", "tissue_site", "umap_1", "umap_2", "cluster"],
             "crop_index": list(dict.fromkeys(common + report.OBJECT_KEY +
                            list(report.PATH_COLUMNS.values()) + ["Metadata_Nucleocentric_Crop_Size"])),
-            "segmentation_index": report.OBJECT_KEY + [report.SEGMENTATION_STATUS_COLUMN,
-                                  report.SEGMENTATION_X_COLUMN, report.SEGMENTATION_Y_COLUMN],
+            "segmentation_index": report.segmentation_file_columns(segmentation_index),
         }
         archive_sources = dict(sources)
         for key, required in columns.items():
@@ -355,7 +352,7 @@ def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, p
         checked = report.prepare_data(pd.read_parquet(archive_sources[INPUTS["umap"]]),
                                       pd.read_parquet(archive_sources[INPUTS["crop_index"]]),
                                       plate=plate, run_id=run_id,
-                                      segmentation=pd.read_parquet(archive_sources[INPUTS["segmentation_index"]]))
+                                      segmentation=report.read_segmentation(archive_sources[INPUTS["segmentation_index"]]))
         if checked != payload:
             raise ValueError("Public input projection changed report values or scope")
         if len(sources) > MAX_MEMBERS or sum(m["bytes"] for m in metadata.values()) > MAX_EXPANDED_BYTES:

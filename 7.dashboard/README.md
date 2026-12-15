@@ -43,10 +43,13 @@ any combination for **both** the hover preview and pinned image. Every selection
 including all five, is tinted and additively mixed from the original grayscale
 JPEGs in the browser; it does not switch to a precomputed composite. Color swatches
 show the fixed display mapping. Unchecking everything shows a clear placeholder.
-The inspector also shows the selected channels' individual grayscale crops. The
-**Segmentation: show** checkbox on its own row below the channel checkboxes shows
-or hides the traced nucleus-boundary outline on both images; it is disabled for
-reports with no outline data.
+The inspector also shows the selected channels' individual grayscale crops.
+The **Segmentation** row controls the saved CellProfiler overlays on the hover
+and pinned channel mixes. Use the color-labeled checkboxes to show cyan nuclei
+outlines, orange cell outlines, or the red dot at the selected nucleus center.
+The **show** checkbox hides or restores all selected layers without resetting
+the individual choices. Neighboring outlines stay visible; the dot does not
+assign an outline to an instance. An unavailable layer is not drawn.
 Pin one cell, then hover another to compare without replacing the pinned cell.
 The selection persists while switching groups or cells; no embedding is refitted.
 Click/tap to pin a cell in the detailed inspector. The inspector gives the
@@ -146,14 +149,16 @@ and image paths are relative to the page, so the whole bundle can move intact.
 
 Every complete build includes `data/pilot.duckdb`; the provenance panel offers a
 download link. It catalogs **only the 6,500 plotted pilot cells**, not all 80,493
-warehouse cells. The current catalog is 10,760,192 bytes and contains:
+warehouse cells. The catalog contains:
 
 - `cells` — 6,500 rows: cell identity, plate/run, line/group/tissue, well/site,
-  time point in hours, object identifiers, UMAP coordinates and nucleus centers.
-  Coordinates retain double precision.
-- `image_assets` — 39,000 rows, keyed by `(cell_id, channel)`: original JPEG
-  paths, byte sizes and SHA-256 hashes for five grayscale channels plus the saved
-  composite. `path` is relative to the **bundle root**, not the `data/` directory.
+  time point, object IDs, UMAP coordinates, and full-field nucleus centers.
+  Mask-based builds also record `crop_center_x`, `crop_center_y` (double-precision
+  crop pixels), and `mask_status` for each row.
+- `image_assets` — keyed by `(cell_id, channel)`: JPEG paths, byte sizes and
+  SHA-256 hashes. There are 39,000 original assets (five grayscale channels and
+  the saved composite per cell), plus one `segmentation` JPEG where saved
+  outlines are available. `path` is relative to the **bundle root**.
 - `report_metadata` — 10 JSON-valued provenance entries, including source
   basenames/checksums, scope and summaries. No private input directory paths.
 

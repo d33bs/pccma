@@ -311,12 +311,13 @@ def test_native_catalog_contains_only_plotted_cells_and_complete_asset_links(bui
             "cancer_group": "VARCHAR", "tissue_site": "VARCHAR", "well": "VARCHAR", "site": "BIGINT",
             "image_number": "BIGINT", "cell_number": "BIGINT", "nucleus_number": "BIGINT",
             "time_point": "BIGINT", "cluster": "BIGINT", "umap_1": "DOUBLE", "umap_2": "DOUBLE",
-            "center_x": "DOUBLE", "center_y": "DOUBLE",
+            "center_x": "DOUBLE", "center_y": "DOUBLE", "crop_center_x": "DOUBLE", "crop_center_y": "DOUBLE",
+            "mask_status": "VARCHAR",
         }
         assert connection.execute("SELECT * FROM cells").fetchall() == [(
             "P1_C03_f01_nuc0003_cell0002", "P1", "pilot", "DAOY", "Medulloblastoma",
             "Central nervous system", "C03", 1, 7, 2, 3, 24, 2,
-            1.25, -2.5, 12.1234567890123, 24.5)]
+            1.25, -2.5, 12.1234567890123, 24.5, None, None, None)]
         rows = connection.execute("SELECT cell_id, channel, path, bytes, sha256 FROM image_assets").fetchall()
         assert len(rows) == 6
         assert {row[1] for row in rows} == set(module.CHANNELS)

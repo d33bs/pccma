@@ -14,6 +14,7 @@ import shutil
 import duckdb
 import pandas as pd
 from PIL import Image
+from pyarrow.parquet import ParquetFile
 
 # Leave headroom below a 1 GB published-site budget; never silently ship an oversized bundle.
 MAX_SITE_BYTES = 950_000_000
@@ -28,12 +29,29 @@ OBJECT_KEY = POSITION_KEY[:3] + [
 ]
 CHANNELS = ["composite", "DNA", "ER", "RNA", "AGP", "Mito"]
 PATH_COLUMNS = {ch: ch if ch == "composite" else f"grayscale_{ch}" for ch in CHANNELS}
-# From 5b.segmentation_outlines: crop-relative nucleus boundary, only (Cells boundaries are not
-# reliable at the current 224px nucleocentric crop size -- see that module's README).
+# The legacy pinned archive is still readable; only mask JPEGs are drawn by the dashboard.
 SEGMENTATION_STATUS_COLUMN = "Nuclei_Segmentation_Boundary_Status"
 SEGMENTATION_X_COLUMN = "Nuclei_Segmentation_Boundary_X"
 SEGMENTATION_Y_COLUMN = "Nuclei_Segmentation_Boundary_Y"
 SEGMENTATION_OK_STATUS = "ok"
+MASK_CHANNEL = "segmentation"
+MASK_COLUMNS = ["mask_status", "crop_center_x", "crop_center_y", "segmentation_jpeg"]
+MASK_STATUSES = {"both", "cells_only", "nuclei_only", "missing_source"}
+
+
+def segmentation_columns(names):
+    """Project the applicable schema without decoding legacy GeoArrow polygons."""
+    if set(MASK_COLUMNS).intersection(names):
+        return OBJECT_KEY + MASK_COLUMNS
+    return OBJECT_KEY + [SEGMENTATION_STATUS_COLUMN, SEGMENTATION_X_COLUMN, SEGMENTATION_Y_COLUMN]
+
+
+def segmentation_file_columns(path):
+    return segmentation_columns(ParquetFile(path).schema.names)
+
+
+def read_segmentation(path):
+    return pd.read_parquet(path, columns=segmentation_file_columns(path))
 
 
 def require_table(frame, columns, label, *, unique=None):
@@ -65,10 +83,9 @@ def prepare_data(umap, index, *, plate, run_id, segmentation=None):
 
     The analysis table does not retain object numbers. Plate/well/site plus the
     unrounded nucleus X/Y is its available key; require uniqueness on both sides.
-    `segmentation` is optional: crop-relative nucleus-boundary rows from
-    5b.segmentation_outlines's segmentation_index.parquet (OBJECT_KEY + status/X/Y only),
-    already scoped to this plate. A cell with no matching row, or a non-"ok" status, simply
-    gets no outline -- this never removes a cell from the plotted set.
+    When supplied, the segmentation index must match every plotted object by
+    its full key. A missing source TIFF is recorded without removing the cell.
+    Older polygon indices are readable for compatibility but not displayed.
     """
     require_table(umap, ["Metadata_Plate"], "UMAP")
     require_table(index, ["Metadata_Plate"], "Crop index")
@@ -106,10 +123,13 @@ def prepare_data(umap, index, *, plate, run_id, segmentation=None):
     for col in metadata:
         if not joined[col].eq(joined[col + "_index"]).all():
             raise ValueError(f"UMAP and crop metadata disagree: {col}")
+    has_mask_index = False
     if segmentation is not None:
-        segmentation_required = OBJECT_KEY + [SEGMENTATION_STATUS_COLUMN]
+        merge_columns = segmentation_columns(segmentation.columns)
+        has_mask_index = "mask_status" in merge_columns
+        segmentation_required = [col for col in merge_columns if col != "segmentation_jpeg"
+                                 and col not in (SEGMENTATION_X_COLUMN, SEGMENTATION_Y_COLUMN)]
         require_table(segmentation, segmentation_required, "Segmentation index", unique=OBJECT_KEY)
-        merge_columns = segmentation_required + [SEGMENTATION_X_COLUMN, SEGMENTATION_Y_COLUMN]
         joined = joined.merge(segmentation[merge_columns], on=OBJECT_KEY, how="left",
                               validate="one_to_one", indicator="_seg_merge")
         if not joined["_seg_merge"].eq("both").all():
@@ -120,9 +140,22 @@ def prepare_data(umap, index, *, plate, run_id, segmentation=None):
                       f"_nuc{int(row['Metadata_Nuclei_Number_Object_Number']):04d}"
                       f"_cell{int(row['Metadata_Cells_Number_Object_Number']):04d}")
         nucleus_outline = None
-        if segmentation is not None and row[SEGMENTATION_STATUS_COLUMN] == SEGMENTATION_OK_STATUS:
+        if segmentation is not None and not has_mask_index and row[SEGMENTATION_STATUS_COLUMN] == SEGMENTATION_OK_STATUS:
             x, y = row[SEGMENTATION_X_COLUMN], row[SEGMENTATION_Y_COLUMN]
             nucleus_outline = {"x": [float(v) for v in x], "y": [float(v) for v in y]}
+        images = {ch: "assets/" + quote(row[col], safe="/") for ch, col in PATH_COLUMNS.items()}
+        mask = {}
+        if has_mask_index:
+            status = row["mask_status"]
+            x, y = float(row["crop_center_x"]), float(row["crop_center_y"])
+            size = row["Metadata_Nucleocentric_Crop_Size"]
+            path = row["segmentation_jpeg"]
+            if (status not in MASK_STATUSES or not (0 <= x < size and 0 <= y < size)
+                    or (status == "missing_source") != bool(pd.isna(path))):
+                raise ValueError(f"Invalid mask data for {identifier}")
+            mask = {"mask_status": status, "crop_center_x": x, "crop_center_y": y}
+            if status != "missing_source":
+                images[MASK_CHANNEL] = "assets/" + quote(relative_crop_path(path).as_posix(), safe="/")
         points.append({
             "id": identifier, "line": row["Metadata_cell_line"], "group": row["cancer_group"],
             "tissue": row["tissue_site"], "well": row["Metadata_Well"],
@@ -132,9 +165,11 @@ def prepare_data(umap, index, *, plate, run_id, segmentation=None):
             "time": int(row["Metadata_time_point"]), "cluster": int(row["cluster"]),
             "x": row["umap_1"], "y": row["umap_2"],
             "cx": row[POSITION_KEY[3]], "cy": row[POSITION_KEY[4]],
-            "images": {ch: "assets/" + quote(row[col], safe="/") for ch, col in PATH_COLUMNS.items()},
+            "images": images,
             "nucleus_outline": nucleus_outline,
+            **mask,
         })
+    mask_count = sum(MASK_CHANNEL in point["images"] for point in points)
     return {
         "schema_version": 1, "plate": plate, "run_id": run_id,
         "summary": {"warehouse_cells": len(crops), "umap_cells": len(points),
@@ -143,9 +178,12 @@ def prepare_data(umap, index, *, plate, run_id, segmentation=None):
                     "cancer_groups": selected.cancer_group.nunique(),
                     "crop_size": int(crops.Metadata_Nucleocentric_Crop_Size.iloc[0]),
                     "timepoints": sorted({int(value) for value in selected.Metadata_time_point}),
-                    "segmentation_cells": sum(1 for point in points if point["nucleus_outline"])},
+                    "segmentation_cells": mask_count if has_mask_index else
+                    sum(1 for point in points if point["nucleus_outline"]),
+                    "mask_cells": mask_count},
         "sources": {"qc": "Inherited published post-QC membership; QC not recalculated."},
-        "images": {"status": "bundled", "message": "Original warehouse JPEGs.", "channels": CHANNELS},
+        "images": {"status": "bundled", "message": "Original warehouse JPEGs.",
+                   "channels": CHANNELS + ([MASK_CHANNEL] if mask_count else [])},
         "points": points,
     }
 
@@ -169,21 +207,27 @@ def build_catalog(bundle, payload, assets):
             or len(points) != payload["summary"]["umap_cells"]):
         raise ValueError("Catalog requires a complete plotted-cell bundle")
     by_path = {asset["path"]: asset for asset in assets}
-    if len(by_path) != len(assets) or len(assets) != len(points) * len(CHANNELS):
+    expected_assets = len(points) * len(CHANNELS) + payload["summary"]["mask_cells"]
+    if len(by_path) != len(assets) or len(assets) != expected_assets:
         raise ValueError("Catalog asset count or uniqueness mismatch")
     cell_columns = ["cell_id", "plate", "run_id", "cell_line", "cancer_group", "tissue_site",
                     "well", "site", "image_number", "cell_number", "nucleus_number",
-                    "time_point", "cluster", "umap_1", "umap_2", "center_x", "center_y"]
+                    "time_point", "cluster", "umap_1", "umap_2", "center_x", "center_y",
+                    "crop_center_x", "crop_center_y", "mask_status"]
     cells, images = [], []
     for point in points:
-        if set(point["images"]) != set(CHANNELS):
+        expected_channels = set(CHANNELS)
+        if point.get("mask_status") in MASK_STATUSES - {"missing_source"}:
+            expected_channels.add(MASK_CHANNEL)
+        if set(point["images"]) != expected_channels:
             raise ValueError("Catalog cell is missing expected channels")
         cells.append((point["id"], payload["plate"], payload["run_id"], point["line"],
                       point["group"], point["tissue"], point["well"], point["site"],
                       point["image"], point["cell"], point["nucleus"], point["time"],
-                      point["cluster"], point["x"], point["y"], point["cx"], point["cy"]))
-        for channel in CHANNELS:
-            path = unquote(point["images"][channel])
+                      point["cluster"], point["x"], point["y"], point["cx"], point["cy"],
+                      point.get("crop_center_x"), point.get("crop_center_y"), point.get("mask_status")))
+        for channel, url in point["images"].items():
+            path = unquote(url)
             relative_crop_path(path.removeprefix("assets/"))
             asset = by_path.get(path)
             if (not path.startswith("assets/") or asset is None
@@ -194,10 +238,10 @@ def build_catalog(bundle, payload, assets):
     if {row[2] for row in images} != set(by_path):
         raise ValueError("Catalog includes assets outside the plotted cells")
     metadata = {
-        "schema_version": 1, "scope": "plotted_pilot_cells_only",
+        "schema_version": 2, "scope": "plotted_pilot_cells_only",
         "plate": payload["plate"], "run_id": payload["run_id"],
         "summary": payload["summary"], "sources": payload["sources"],
-        "channels": CHANNELS, "images": payload["images"],
+        "channels": payload["images"]["channels"], "images": payload["images"],
         "path_base": "bundle_root", "duckdb_version": duckdb.__version__,
     }
     metadata_rows = [(key, json.dumps(value, sort_keys=True, allow_nan=False))
@@ -219,13 +263,16 @@ def build_catalog(bundle, payload, assets):
                 umap_1 DOUBLE NOT NULL CHECK (isfinite(umap_1)),
                 umap_2 DOUBLE NOT NULL CHECK (isfinite(umap_2)),
                 center_x DOUBLE NOT NULL CHECK (isfinite(center_x)),
-                center_y DOUBLE NOT NULL CHECK (isfinite(center_y))
+                center_y DOUBLE NOT NULL CHECK (isfinite(center_y)),
+                crop_center_x DOUBLE CHECK (isfinite(crop_center_x) AND crop_center_x >= 0),
+                crop_center_y DOUBLE CHECK (isfinite(crop_center_y) AND crop_center_y >= 0),
+                mask_status VARCHAR CHECK (mask_status IN ('both', 'cells_only', 'nuclei_only', 'missing_source'))
             )
         """).fetchall()
         connection.execute("""
             CREATE TABLE image_assets (
                 cell_id VARCHAR NOT NULL REFERENCES cells(cell_id),
-                channel VARCHAR NOT NULL CHECK (channel IN ('composite', 'DNA', 'ER', 'RNA', 'AGP', 'Mito')),
+                channel VARCHAR NOT NULL CHECK (channel IN ('composite', 'DNA', 'ER', 'RNA', 'AGP', 'Mito', 'segmentation')),
                 path VARCHAR NOT NULL UNIQUE, bytes BIGINT NOT NULL CHECK (bytes > 0),
                 sha256 VARCHAR NOT NULL CHECK (regexp_full_match(sha256, '[0-9a-f]{64}')),
                 PRIMARY KEY (cell_id, channel)
@@ -262,7 +309,7 @@ def build_catalog(bundle, payload, assets):
         """).fetchall()[0][0]
         incomplete = connection.execute("""
             SELECT c.cell_id FROM cells c LEFT JOIN image_assets a USING (cell_id)
-            GROUP BY c.cell_id HAVING count(a.channel) <> ?
+            GROUP BY c.cell_id HAVING count(*) FILTER (WHERE a.channel <> 'segmentation') <> ?
         """, [len(CHANNELS)]).fetchall()
         if orphans or incomplete:
             raise ValueError("Catalog read-back referential integrity mismatch")
@@ -288,13 +335,7 @@ def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
     segmentation = None
     if segmentation_index_path is not None:
         segmentation_index_path = Path(segmentation_index_path)
-        # Explicit column selection: this file also carries a native GeoArrow geometry column
-        # (5b.segmentation_outlines) that this environment has no reason to decode, and reading
-        # it back through pyarrow in a process that has geoarrow.pyarrow loaded can hang at
-        # interpreter shutdown (see segmentation_outlines.py's CAUTION) -- not requesting the
-        # column at all sidesteps that regardless of whether this venv even has the package.
-        segmentation = pd.read_parquet(segmentation_index_path, columns=OBJECT_KEY + [
-            SEGMENTATION_STATUS_COLUMN, SEGMENTATION_X_COLUMN, SEGMENTATION_Y_COLUMN])
+        segmentation = read_segmentation(segmentation_index_path)
         segmentation = segmentation.loc[segmentation.Metadata_Plate.eq(plate)]
     payload = prepare_data(pd.read_parquet(umap_path), pd.read_parquet(index_path),
                            plate=plate, run_id=run_id, segmentation=segmentation)
@@ -330,7 +371,7 @@ def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
                 data = source.read_bytes()
                 with Image.open(io.BytesIO(data)) as image:
                     image.load()
-                    expected_mode = "RGB" if channel == "composite" else "L"
+                    expected_mode = "RGB" if channel in {"composite", MASK_CHANNEL} else "L"
                     size = payload["summary"]["crop_size"]
                     if image.format != "JPEG" or image.mode != expected_mode or image.size != (size, size):
                         raise ValueError(f"Wrong JPEG geometry/mode: {relative}")
@@ -386,7 +427,7 @@ def main(argv=None):
     parser.add_argument("--crop-index", type=Path, required=True)
     parser.add_argument("--warehouse", type=Path, help="Extracted warehouse root containing crops/ (read only)")
     parser.add_argument("--segmentation-index", type=Path, dest="segmentation_index_path",
-                       help="5b.segmentation_outlines's segmentation_index.parquet (optional; adds nucleus outlines)")
+                       help="Segmentation crop index (optional; adds saved outline JPEGs and recorded centers)")
     parser.add_argument("--plate", default="BR00150695")
     parser.add_argument("--run-id", required=True, help="Crop warehouse run identifier for provenance")
     parser.add_argument("--output", type=Path, required=True, help="New output directory; never overwritten")

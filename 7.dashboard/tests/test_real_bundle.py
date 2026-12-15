@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from urllib.parse import unquote, urljoin
 
 import pytest
@@ -31,7 +32,9 @@ def real_pilot():
     assert payload["plate"] == "BR00150695"
     assert payload["run_id"] == "BR00150695-20261113T155150Z-g790ecb4"
     assert payload["summary"]["umap_cells"] == len(payload["points"]) == 6500
-    assert payload["images"]["files"] == len(manifest["assets"]) == 39000
+    masks = sum("segmentation" in point["images"] for point in payload["points"])
+    assert masks == payload["summary"].get("mask_cells", 0)
+    assert payload["images"]["files"] == len(manifest["assets"]) == 39000 + masks
     return bundle, payload, manifest
 
 
@@ -44,7 +47,7 @@ def test_real_pilot_all_assets_match_original_warehouse_hashes(real_pilot):
     assert hashes.is_file(), "Real source hashes are required, not only self-generated bundle hashes"
     assets = {asset["path"]: asset for asset in manifest["assets"]}
     referenced = {unquote(path) for point in payload["points"] for path in point["images"].values()}
-    assert len(assets) == len(referenced) == 39000
+    assert len(assets) == len(referenced) == payload["images"]["files"]
     assert set(assets) == referenced
     original = {}
     with gzip.open(hashes, "rt") as stream:
@@ -113,7 +116,8 @@ def test_real_pilot_native_hover_all_lines_channels_mobile_and_file_open(real_pi
         assert page.locator("#crop-area img").evaluate_all("images=>images.every(img=>img.complete&&img.naturalWidth===224&&img.naturalHeight===224)")
         assert page.locator(".image-error").count() == 0
         sources = page.locator("#crop-area img").evaluate_all("images=>images.map(img=>img.src)")
-        assert set(sources) == {urljoin(origin + "/pccma/report/", path) for channel, path in points_by_id[target["id"]]["images"].items() if channel != "composite"}
+        assert set(sources) == {urljoin(origin + "/pccma/report/", points_by_id[target["id"]]["images"][channel])
+                                for channel in ("DNA", "ER", "RNA", "AGP", "Mito")}
         page.mouse.click(target["x"], target["y"])
         expect(page.locator("#pin-status")).to_have_text("Pinned")
         for channel in ["DNA", "ER", "RNA", "AGP", "Mito"]:
@@ -166,6 +170,19 @@ def test_real_pilot_native_hover_all_lines_channels_mobile_and_file_open(real_pi
     direct.locator("#next-cell").click()
     expect(direct.locator("#crop-area img")).to_have_count(5)
     assert direct.locator("#crop-area img").evaluate_all("images=>images.every(img=>img.naturalWidth===224)")
+    masked = next((point for point in payload["points"] if "segmentation" in point["images"]), None)
+    if masked is not None:
+        direct.locator("#group-select").select_option(masked["group"])
+        direct.evaluate("id => dashboard.selectPoint(id)", masked["id"])
+        expect(direct.locator("#cell-id")).to_have_text(masked["id"])
+        mix = direct.locator("#crop-area canvas")
+        mask_label = re.compile(r"nuclei outlines · cell outlines · nucleus center|saved outlines and nucleus center")
+        expect(mix).to_have_attribute("aria-label", mask_label)
+        toggle = direct.locator("#segmentation-toggle")
+        toggle.uncheck()
+        expect(mix).not_to_have_attribute("aria-label", mask_label)
+        toggle.check()
+        expect(mix).to_have_attribute("aria-label", mask_label)
     direct.close()
     if evidence:
         (Path(evidence) / "browser-verification.json").write_text(json.dumps({
@@ -251,6 +268,9 @@ def test_real_pilot_mixes_grayscale_for_hover_and_pin_and_serves_catalog(
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("request", lambda request: requests.append(request.url))
     page.goto(origin + prefix + "/", wait_until="load")
+    segmentation = page.locator("#segmentation-toggle")
+    if segmentation.count() and segmentation.is_enabled():
+        segmentation.uncheck()
     lines = page.evaluate("[...new Set(dashboard.visiblePoints.map(p=>p.line))]")
     target = isolated_target(page, lines[0])
     other = isolated_target(page, lines[1])
