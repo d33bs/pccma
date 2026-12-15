@@ -22,6 +22,12 @@
 .swatch[data-channel="RNA"]{background:#ffd166}
 .swatch[data-channel="AGP"]{background:#ff5fa2}
 .swatch[data-channel="Mito"]{background:#ff6b4d}
+.lede{font-size:13px;color:var(--text);margin-top:6px;max-width:92ch;line-height:1.45}
+.lede:empty{display:none}
+.header-side{display:flex;flex-direction:column;align-items:flex-end;gap:16px}
+.brand-logo{display:block;line-height:0;border-radius:4px}
+.brand-logo img{display:block;height:56px;width:auto}
+@media(max-width:800px){.header-side{display:contents}.brand-logo{order:-1;align-self:flex-end}.brand-logo img{height:40px}}
 .toggle-row-label{font-size:12px;color:var(--muted);cursor:default;align-self:center}
 .swatch[data-segmentation="nuclei"]{background:#38e6ff}
 .swatch[data-segmentation="cells"]{background:#ff9130}

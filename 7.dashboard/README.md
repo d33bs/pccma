@@ -35,7 +35,10 @@ older embedded PNG examples.
 
 ## Use the page
 
-The header shows the plate ID and its timepoint(s) in hours; the provenance
+The header shows the PCCMA logo (top right, from `logo/`, inlined from
+`web/pccma-logo.svg` so the page stays one file), a one-sentence summary of the
+content built from the report's own counts, and the plate ID and timepoint(s) in
+hours; the provenance
 panel at the bottom repeats it alongside the other source metadata. Choose a
 cancer group and hover a point to preview its crop beside the pointer, kept
 inside the browser window. The five channel checkboxes above the plot select

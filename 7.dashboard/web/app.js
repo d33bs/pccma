@@ -262,6 +262,12 @@
       : timepoints.length > 1 ? `Timepoints ${timepoints.join(', ')} h` : null;
     $('plate-label').textContent = 'Plate ' + (data.plate ?? 'not recorded') + ' · exact crop-key joins · published post-QC cells'
       + (timepointLabel ? ' · ' + timepointLabel : '');
+    // One plain sentence on what the page holds; every figure comes from the report data.
+    const lineCount = new Set(points.map(point => point.line)).size;
+    const maskCount = Number(data.summary?.mask_cells) || 0;
+    $('page-summary').textContent = `${number(points.length)} post-QC single cells from ${number(lineCount)} cell lines `
+      + `(${number(groups.length)} cancer groups), shown on UMAP embeddings with their Cell Painting image crops`
+      + (maskCount ? ' and saved CellProfiler segmentation outlines.' : '.');
     const summaries = [[points.length, 'plotted cells'], [new Set(points.map(point => point.line)).size, 'cell lines'], [groups.length, 'cancer groups'], [data.summary?.warehouse_cells, 'warehouse cells']];
     for (const [count, label] of summaries) {
       const item = element('div', undefined, 'summary-item');

@@ -75,6 +75,8 @@ def site(tables, tmp_path):
 
 
 def pointer_target(page, index=0):
+    # The plot may sit partly below a short viewport; hit-test coordinates must be on screen.
+    page.locator("#plot").scroll_into_view_if_needed()
     return page.evaluate("""index => {
         const point = dashboard.visiblePoints[index];
         const screen = dashboard.projection.forward(point);
@@ -252,3 +254,25 @@ def test_real_plate_coordinates_all_groups_without_fake_image_requests(browser, 
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors
     page.close()
+
+
+def test_header_shows_logo_top_right_with_content_summary(browser, origin, site):
+    _, payload = site
+    desktop = browser.new_page(viewport={"width": 1440, "height": 900})
+    desktop.goto(origin + "/pccma/report/", wait_until="load")
+    logo = desktop.locator(".brand-logo img")
+    expect(logo).to_be_visible()
+    box = logo.bounding_box()
+    assert box["x"] + box["width"] > 1440 - 60 and box["y"] < 120, box  # top right of the header
+    assert desktop.evaluate("""() => {
+        const image = document.querySelector('.brand-logo img');
+        return image.complete && image.naturalWidth > 0;
+    }""")
+    expect(desktop.locator("#page-summary")).to_contain_text(
+        f"{payload['summary']['umap_cells']} post-QC single cells")
+    desktop.close()
+    mobile = browser.new_page(viewport={"width": 390, "height": 844})
+    mobile.goto(origin + "/pccma/report/", wait_until="load")
+    expect(mobile.locator(".brand-logo img")).to_be_visible()
+    assert mobile.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    mobile.close()

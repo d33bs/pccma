@@ -193,6 +193,8 @@ test('static template inlines exactly one of each build placeholder without exte
   }
   assert.match(template, /<script type="application\/json" id="report-data">__REPORT_DATA__<\/script>/);
   assert.match(template, /href="https:\/\/github.com\/WayScience\/pccma"/);
+  assert.equal(template.split('__REPORT_LOGO__').length - 1, 1, 'the logo is inlined once as a data URI at build time');
+  assert.match(template, /<img src="__REPORT_LOGO__" alt="PCCMA: Pediatric Cancer Cell Morphology Atlas"/);
   assert.doesNotMatch(template, /<script[^>]+(?:src=|type="module")/);
   assert.doesNotMatch(template, /<link[^>]+stylesheet/);
   assert.ok(existsSync(new URL('../web/style.css', import.meta.url)));
@@ -279,6 +281,19 @@ test('mounted dashboard initializes the first group, genuine pointer hover/pin a
   assert.equal(f.imageRequests.length, 0, 'unavailable reports must never request images');
   f.elements.get('unpin-cell').emit('click');
   assert.equal(api.selectedPoint, null);
+});
+test('page summary states the content from report data and mentions outlines only when present', () => {
+  const plain = fixture(reportFixture);
+  app.mountDashboard(plain.document, plain.window);
+  const text = plain.elements.get('page-summary').textContent;
+  assert.match(text, /^3 post-QC single cells from 3 cell lines \(2 cancer groups\)/);
+  assert.match(text, /Cell Painting image crops\.$/);
+  assert.doesNotMatch(text, /segmentation/);
+  const masked = structuredClone(reportFixture);
+  masked.summary.mask_cells = 3;
+  const withMasks = fixture(masked);
+  app.mountDashboard(withMasks.document, withMasks.window);
+  assert.match(withMasks.elements.get('page-summary').textContent, /saved CellProfiler segmentation outlines\.$/);
 });
 test('plate header and provenance mention the plate timepoint', () => {
   const f = fixture(reportFixture);

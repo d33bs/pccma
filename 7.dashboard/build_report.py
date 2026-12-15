@@ -4,6 +4,7 @@
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -395,6 +396,11 @@ def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
         replacements = {"__REPORT_CSS__": (web_dir / "style.css").read_text(),
                         "__REPORT_JS__": (web_dir / "app.js").read_text(),
                         "__REPORT_DATA__": embedded}
+        logo = web_dir / "pccma-logo.svg"
+        if "__REPORT_LOGO__" in template:
+            # Inline the repository logo so the page stays one self-contained file (also under file://).
+            replacements["__REPORT_LOGO__"] = ("data:image/svg+xml;base64,"
+                                               + base64.b64encode(logo.read_bytes()).decode("ascii"))
         if any(template.count(token) != 1 for token in replacements):
             raise ValueError("Report template must contain each placeholder exactly once")
         html = re.sub("|".join(replacements), lambda match: replacements[match.group()], template)
@@ -405,7 +411,8 @@ def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
                     "images": payload["images"], "catalog": payload["catalog"], "assets": assets,
                     "index_sha256": sha256(staging / "index.html"),
                     "code_sha256": {p.name: sha256(p) for p in [Path(__file__),
-                        web_dir / "template.html", web_dir / "style.css", web_dir / "app.js"]}}
+                        web_dir / "template.html", web_dir / "style.css", web_dir / "app.js",
+                        *([logo] if "__REPORT_LOGO__" in replacements else [])]}}
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         total_bytes = sum(path.stat().st_size for path in staging.rglob("*") if path.is_file())
         if total_bytes > MAX_SITE_BYTES:
