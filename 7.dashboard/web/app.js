@@ -248,6 +248,14 @@
     const availableLayers = new Set(points.flatMap(availableSegmentation));
     const bundled = data.images?.status === 'bundled';
     $('catalog-download').hidden = data.catalog?.path !== 'data/pilot.duckdb';
+    const example = data.example_warehouse;
+    const exampleBundled = example?.status === 'bundled' && example.path === 'data/pccma-example-warehouse.zip'
+      && Number.isFinite(example.bytes) && Number.isFinite(example.cells) && Number.isFinite(example.images);
+    $('example-warehouse').hidden = !exampleBundled;
+    if (exampleBundled) {
+      $('example-warehouse-link').setAttribute('href', example.path);
+      $('example-warehouse-note').textContent = `ZIP, ${(example.bytes / 1e6).toFixed(1)} MB · ${number(example.cells)} cells · ${example.profiles === true ? 'images, outlines, profiles' : 'images, outlines'}`;
+    }
     const palette = ['#73b9d7', '#eba16d', '#9dc88c', '#c6a0d8', '#e3859d', '#6ec8ba', '#d5c575', '#95a1e1', '#d7ad91', '#88b7a2', '#c2b6e8', '#d7a8bf', '#8cc8d1', '#b6c079'];
     let state = createState(points), visible = [], projection;
     let view = { zoom: 1, panX: 0, panY: 0 };

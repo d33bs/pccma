@@ -11,9 +11,12 @@ import json
 import math
 import re
 import shutil
+import zipfile
 
 import duckdb
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from PIL import Image
 from pyarrow.parquet import ParquetFile
 
@@ -38,6 +41,27 @@ SEGMENTATION_OK_STATUS = "ok"
 MASK_CHANNEL = "segmentation"
 MASK_COLUMNS = ["mask_status", "crop_center_x", "crop_center_y", "segmentation_jpeg"]
 MASK_STATUSES = {"both", "cells_only", "nuclei_only", "missing_source"}
+# Example warehouse download: the Cytomining Warehouse Specification, as vendored by cp-anywhere.
+EXAMPLE_WAREHOUSE_PATH = "data/pccma-example-warehouse.zip"
+EXAMPLE_ROOT = "pccma-example-warehouse"
+WAREHOUSE_SPEC_VERSION = "0.1.0"
+WAREHOUSE_SPEC_URL = "https://github.com/WayScience/iceberg-bioimage/blob/main/docs/src/warehouse-spec.md"
+CROPS_TABLE = "images.image_crops"
+SEGMENTATIONS_TABLE = "images.cell_segmentations"
+UMAP_TABLE = "embeddings.cells_umap_by_cancer_group"
+CELLPROFILER_TABLE = "profiles.cellprofiler_single_cell_normalized"
+MORPHEM_TABLE = "profiles.morphem_single_cell_normalized"
+TABLE_JOIN_KEYS = ["image_id", "object_id"]
+TABLE_ROLES = {CROPS_TABLE: "image_crops", SEGMENTATIONS_TABLE: "annotations", UMAP_TABLE: "embeddings",
+               CELLPROFILER_TABLE: "profiles", MORPHEM_TABLE: "profiles"}
+JPEG_COLUMNS = {channel: f"{channel}_jpeg" for channel in CHANNELS}
+# CellProfiler's Image_* columns hold the original TIFF names and absolute paths.
+PRIVATE_COLUMN_PREFIX = "Image_"
+SEGMENTATION_BOX_COLUMNS = [f"Metadata_{compartment}_AreaShape_BoundingBox{bound}_{axis}"
+                            for compartment in ("Nuclei", "Cells") for bound in ("Minimum", "Maximum")
+                            for axis in ("X", "Y")]
+EXAMPLE_CELLS_PER_LINE = 2
+EXAMPLE_MAX_BYTES = 25_000_000
 
 
 def segmentation_columns(names):
@@ -321,8 +345,384 @@ def build_catalog(bundle, payload, assets):
             "schema_version": 1, "path_base": "bundle_root"}
 
 
+def select_example_cells(points, per_line=EXAMPLE_CELLS_PER_LINE):
+    """Pick a small, deterministic sample with every cell line represented.
+
+    Cells with both saved outlines come first so the example shows what the
+    segmentation layer holds; ties break on the stable cell identifier.
+    """
+    chosen = []
+    for line in sorted({point["line"] for point in points}):
+        members = sorted((point for point in points if point["line"] == line),
+                         key=lambda point: (point.get("mask_status") != "both", point["id"]))
+        chosen.extend(members[:per_line])
+    return sorted(chosen, key=lambda point: point["id"])
+
+
+def _point_keys(points, plate):
+    """The six-column CellProfiler object key of each plotted cell, in the given order."""
+    return pd.DataFrame({
+        "Metadata_Plate": plate, "Metadata_Well": [p["well"] for p in points],
+        "Metadata_Site": [p["site"] for p in points], "Metadata_ImageNumber": [p["image"] for p in points],
+        "Metadata_Nuclei_Number_Object_Number": [p["nucleus"] for p in points],
+        "Metadata_Cells_Number_Object_Number": [p["cell"] for p in points],
+    })[OBJECT_KEY]
+
+
+def _matching_rows(keys, points, plate, label):
+    """Row positions of the plotted cells inside a profile's key columns, in cell order, one each."""
+    wanted = _point_keys(points, plate)
+    wanted["_order"] = range(len(wanted))
+    keys = keys.reset_index(drop=True)
+    keys["_row"] = range(len(keys))
+    found = keys.merge(wanted, on=OBJECT_KEY, how="inner")
+    if len(found) != len(points) or found["_order"].nunique() != len(points):
+        raise ValueError(f"{label}: expected exactly one profile row for each of {len(points)} plotted cells, "
+                         f"found {len(found)}")
+    return found.sort_values("_order")["_row"].tolist()
+
+
+def example_profile_rows(path, points, plate):
+    """Read only the sample cells' rows of a large single-cell profile.
+
+    The Image_* columns (original TIFF names and absolute paths) are never
+    copied. Columns are read in batches so a multi-GB plate profile is never
+    held whole in memory.
+    """
+    path = Path(path)
+    names = ParquetFile(path).schema_arrow.names
+    if not set(OBJECT_KEY).issubset(names):
+        raise ValueError(f"{path.name}: lacks the object key columns {OBJECT_KEY}")
+    rows = pa.array(_matching_rows(pq.read_table(path, columns=OBJECT_KEY).to_pandas(), points, plate, path.name))
+    public = [name for name in names if not name.startswith(PRIVATE_COLUMN_PREFIX)]
+    columns = {}
+    for start in range(0, len(public), 256):
+        batch = pq.read_table(path, columns=public[start:start + 256]).take(rows)
+        columns.update({name: batch[name] for name in batch.column_names})
+    return pa.table(columns)
+
+
+def _identifiers(points, plate, dataset):
+    return [("dataset_id", pa.array([dataset] * len(points), pa.string())),
+            ("image_id", pa.array([f"{plate}_{p['well']}_f{p['site']:02d}" for p in points], pa.string())),
+            ("object_id", pa.array([p["id"] for p in points], pa.string()))]
+
+
+def _profile_table(path, points, plate, dataset, label):
+    """A packaged profile subset as a warehouse table: identifiers first, all of its columns after."""
+    table = pq.read_table(path)
+    if table.num_rows != len(points):
+        raise ValueError(f"{label}: expected {len(points)} sample rows, found {table.num_rows}")
+    table = table.take(pa.array(_matching_rows(table.select(OBJECT_KEY).to_pandas(), points, plate, label)))
+    ids = _identifiers(points, plate, dataset)
+    if {name for name, _ in ids} & set(table.column_names):
+        raise ValueError(f"{label}: already has warehouse identifier columns")
+    return pa.table(dict(ids + [(name, table[name]) for name in table.column_names]))
+
+
+def _example_tables(bundle, payload, points, profiles):
+    """Build the warehouse tables as Arrow tables, JPEG bytes included.
+
+    image_id names the field of view and object_id the plotted cell (the
+    dashboard's cell identifier), so (image_id, object_id) is unique per row
+    and joins every table without any path lookup.
+    """
+    plate, dataset, size = payload["plate"], payload["run_id"], payload["summary"]["crop_size"]
+    ids = _identifiers(points, plate, dataset)
+    keys = _point_keys(points, plate)
+    key = [(name, pa.array(keys[name].tolist(), pa.string() if name in OBJECT_KEY[:2] else pa.int64()))
+           for name in OBJECT_KEY]
+    common = ids + key + [
+        ("Metadata_cell_line", pa.array([p["line"] for p in points], pa.string())),
+        ("Metadata_time_point", pa.array([p["time"] for p in points], pa.int64())),
+        ("Metadata_Nuclei_Location_Center_X", pa.array([p["cx"] for p in points], pa.float64())),
+        ("Metadata_Nuclei_Location_Center_Y", pa.array([p["cy"] for p in points], pa.float64()))]
+    for point in points:
+        if not point["id"].startswith(f"{plate}_{point['well']}_f{point['site']:02d}_nuc"):
+            raise ValueError(f"Cell identifier does not extend its image identifier: {point['id']}")
+
+    def jpeg(point, channel):
+        url = point["images"].get(channel)
+        if not url:
+            return None
+        return (bundle / "assets" / relative_crop_path(unquote(url.removeprefix("assets/")))).read_bytes()
+
+    def binary(channel):
+        return pa.array([jpeg(point, channel) for point in points], pa.binary())
+
+    codec = ("image_codec", pa.array(["jpeg"] * len(points), pa.string()))
+    crop_size = ("crop_size", pa.array([size] * len(points), pa.int64()))
+    tables = {
+        CROPS_TABLE: pa.table(dict(common + [crop_size, codec] + [
+            (column, binary(channel)) for channel, column in JPEG_COLUMNS.items()])),
+        UMAP_TABLE: pa.table(dict(common + [
+            ("cancer_group", pa.array([p["group"] for p in points], pa.string())),
+            ("tissue_site", pa.array([p["tissue"] for p in points], pa.string())),
+            ("cluster", pa.array([p["cluster"] for p in points], pa.int64())),
+            ("umap_1", pa.array([p["x"] for p in points], pa.float64())),
+            ("umap_2", pa.array([p["y"] for p in points], pa.float64()))])),
+    }
+    morphem = None
+    if profiles:
+        tables[CELLPROFILER_TABLE] = _profile_table(
+            profiles["cellprofiler"], points, plate, dataset, "CellProfiler profiles")
+        morphem = tables[MORPHEM_TABLE] = _profile_table(
+            profiles["morphem"], points, plate, dataset, "MorphEm profiles")
+    missing = [name for name in SEGMENTATION_BOX_COLUMNS if morphem is None or name not in morphem.column_names]
+    boxes = [(name, pa.nulls(len(points), pa.float64()) if name in missing else morphem[name])
+             for name in SEGMENTATION_BOX_COLUMNS]
+    tables[SEGMENTATIONS_TABLE] = pa.table(dict(common + [
+        ("mask_status", pa.array([p.get("mask_status") for p in points], pa.string())),
+        ("crop_center_x", pa.array([p.get("crop_center_x") for p in points], pa.float64())),
+        ("crop_center_y", pa.array([p.get("crop_center_y") for p in points], pa.float64())),
+        crop_size, codec, ("segmentation_jpeg", binary(MASK_CHANNEL))] + boxes))
+    return tables
+
+
+def _parquet_bytes(table):
+    """Serialize deterministically; dictionary-encode only the non-binary columns.
+
+    The table's identity, role and join keys ride in the file's own schema
+    metadata, so the warehouse needs no separate JSON file.
+    """
+    buffer = io.BytesIO()
+    plain = [field.name for field in table.schema if not pa.types.is_binary(field.type)]
+    pq.write_table(table, buffer, compression="zstd", use_dictionary=plain)
+    return buffer.getvalue()
+
+
+EXAMPLE_README = """# PCCMA example data warehouse
+
+A small, real sample of the object image warehouse behind the interactive UMAP
+page, laid out like a Cytomining warehouse (specification __SPEC_VERSION__,
+<__SPEC_URL__>): __CELLS__ cells
+(__PER_LINE__ per cell line, __LINES__ cell lines) from plate __PLATE__
+(run __RUN_ID__), chosen deterministically. The full plate holds
+__WAREHOUSE_CELLS__ cells; the page plots __UMAP_CELLS__ of them. The JPEG bytes
+are identical to the ones the page serves.
+
+## Layout
+
+```
+__ROOT__/
+    images/image_crops/part-0000.parquet
+    images/cell_segmentations/part-0000.parquet
+    embeddings/cells_umap_by_cancer_group/part-0000.parquet
+__PROFILE_TREE__    README.md
+```
+
+A table `<namespace>.<table>` lives in `<namespace>/<table>/`. There is no JSON
+file: each Parquet file carries `table_name`, `role`, `join_keys` and
+`warehouse_spec_version` in its own schema metadata.
+
+| Table | Role | One row per |
+| --- | --- | --- |
+| `images.image_crops` | `image_crops` | cell: identifiers, cell line, time point, nucleus position, crop size and the six image bytes |
+| `images.cell_segmentations` | `annotations` | cell: the saved outlines as an image, mask status, crop center and CellProfiler's nucleus and cell bounding boxes |
+| `embeddings.cells_umap_by_cancer_group` | `embeddings` | cell: the UMAP coordinates, cluster, cancer group and tissue site |
+__PROFILE_ROWS__
+All tables join on `image_id` (the field of view, `<plate>_<well>_f<site>`) and
+`object_id` (the cell, `<image_id>_nuc<n>_cell<n>`), which are unique per row. The
+CellProfiler object numbers stay as `Metadata_*` columns.
+
+## Images are inside the Parquet
+
+`images.image_crops` stores each crop as JPEG bytes in a binary column:
+`composite_jpeg` (RGB display mix), `DNA_jpeg`, `ER_jpeg`, `RNA_jpeg`, `AGP_jpeg` and
+`Mito_jpeg` (8-bit grayscale). Every image is __CROP__ x __CROP__ pixels,
+centered on the nucleus; `image_codec` names the codec.
+
+## Segmentations
+
+`images.cell_segmentations.segmentation_jpeg` is an RGB image (blue plane:
+nuclei outlines, red plane: cell outlines) from the saved CellProfiler outlines;
+it is present for __MASKS__ of __CELLS__ cells, and `mask_status` says which outlines
+exist. `crop_center_x` / `crop_center_y` give the nucleus center in crop pixels.
+__BOX_NOTE__
+__PROFILE_NOTE__
+## Try it
+
+From this folder:
+
+```python
+import duckdb
+
+duckdb.sql('''
+    SELECT c.object_id, c.Metadata_cell_line, s.mask_status,
+           octet_length(c.DNA_jpeg) AS dna_jpeg_bytes, e.cancer_group, e.umap_1, e.umap_2
+    FROM 'images/image_crops/part-0000.parquet' c
+    JOIN 'images/cell_segmentations/part-0000.parquet' s USING (image_id, object_id)
+    JOIN 'embeddings/cells_umap_by_cancer_group/part-0000.parquet' e USING (image_id, object_id)
+    ORDER BY c.object_id
+''').show()
+```
+
+```python
+import io
+
+import pandas as pd
+from PIL import Image
+
+crops = pd.read_parquet('images/image_crops')
+first = crops.iloc[0]
+image = Image.open(io.BytesIO(first['composite_jpeg']))
+print(first['object_id'], image.size, image.mode)
+```
+__PROFILE_SNIPPET__
+## Not included
+
+Source TIFFs, so there are no `images.image_assets` or `images.source_images`
+tables. The specification also asks for a `warehouse_manifest.json` at the root;
+this sample leaves it out on purpose, so a validator that requires it will not
+accept the folder as is.__NOT_INCLUDED__
+
+## Caveats
+
+The JPEGs are 8-bit lossy visual derivatives, not quantitative intensity data.
+The cells are a sample, not a statistically representative subset. Post-QC
+membership is inherited from the published profiles, not recalculated.
+"""
+
+EXAMPLE_PROFILE_TREE = """    profiles/cellprofiler_single_cell_normalized/part-0000.parquet
+    profiles/morphem_single_cell_normalized/part-0000.parquet
+"""
+
+EXAMPLE_PROFILE_ROWS = """| `profiles.cellprofiler_single_cell_normalized` | `profiles` | cell: its normalized CellProfiler profile, __CP_COLUMNS__ columns |
+| `profiles.morphem_single_cell_normalized` | `profiles` | cell: its normalized MorphEm profile, __MORPHEM_COLUMNS__ columns |
+"""
+
+EXAMPLE_PROFILE_NOTE = """
+## Profiles
+
+The two `profiles.*` tables are the single-cell profiles after QC and
+normalization, with every feature (no feature selection), for just these cells:
+`cellprofiler_single_cell_normalized` has the CellProfiler features (columns such
+as `__CP_FEATURE__`) and `morphem_single_cell_normalized` the 1,920 MorphEm
+features (such as `__MORPHEM_FEATURE__`). Both keep the profile's own `Metadata_*`
+columns. The `Image_*` columns (original TIFF names and absolute paths) are left
+out. Each file's schema metadata names the source profile file and its SHA-256.
+"""
+
+EXAMPLE_PROFILE_SNIPPET = """
+```python
+import duckdb
+
+duckdb.sql('''
+    SELECT c.object_id, c.__CP_FEATURE__, m.__MORPHEM_FEATURE__
+    FROM 'profiles/cellprofiler_single_cell_normalized/part-0000.parquet' c
+    JOIN 'profiles/morphem_single_cell_normalized/part-0000.parquet' m USING (image_id, object_id)
+    ORDER BY c.object_id
+''').show()
+```
+"""
+
+EXAMPLE_NO_PROFILES_NOTE = """
+## Profiles
+
+This build was made without profile inputs, so there are no `profiles.*` tables
+and the bounding-box columns are empty.
+"""
+
+EXAMPLE_BOX_NOTE = (
+    "The bounding boxes (`Metadata_Nuclei_AreaShape_BoundingBox*` and\n"
+    "`Metadata_Cells_AreaShape_BoundingBox*`, in image pixels) are CellProfiler's own.\n")
+
+
+def _first_feature(table, prefix):
+    return next(name for name in table.column_names
+                if not name.startswith(("Metadata_", "dataset_id", "image_id", "object_id")) and prefix in name)
+
+
+def _example_readme(info):
+    profiled = info["profiles"] is not None
+    text = EXAMPLE_README
+    if profiled:
+        cp, morphem = info["profiles"]
+        fill = {"__CP_COLUMNS__": f"{cp.num_columns:,}", "__MORPHEM_COLUMNS__": f"{morphem.num_columns:,}",
+                "__CP_FEATURE__": _first_feature(cp, "_"), "__MORPHEM_FEATURE__": _first_feature(morphem, "MorphEm")}
+        parts = {"__PROFILE_TREE__": EXAMPLE_PROFILE_TREE, "__PROFILE_ROWS__": EXAMPLE_PROFILE_ROWS,
+                 "__PROFILE_NOTE__": EXAMPLE_PROFILE_NOTE, "__PROFILE_SNIPPET__": EXAMPLE_PROFILE_SNIPPET,
+                 "__BOX_NOTE__": EXAMPLE_BOX_NOTE,
+                 "__NOT_INCLUDED__": " Bulk (per-well) profiles and the feature-selected profiles are not part of\nthis sample either."}
+    else:
+        fill = {}
+        parts = {"__PROFILE_TREE__": "", "__PROFILE_ROWS__": "", "__PROFILE_NOTE__": EXAMPLE_NO_PROFILES_NOTE,
+                 "__PROFILE_SNIPPET__": "", "__BOX_NOTE__": "", "__NOT_INCLUDED__": ""}
+    for key, value in parts.items():
+        text = text.replace(key, value)
+    fill.update({"__SPEC_VERSION__": WAREHOUSE_SPEC_VERSION, "__SPEC_URL__": WAREHOUSE_SPEC_URL,
+                 "__CELLS__": info["cells"], "__MASKS__": info["mask_cells"], "__PER_LINE__": EXAMPLE_CELLS_PER_LINE,
+                 "__LINES__": len(info["lines"]), "__PLATE__": info["plate"], "__RUN_ID__": info["run_id"],
+                 "__ROOT__": EXAMPLE_ROOT, "__CROP__": info["crop_size"],
+                 "__WAREHOUSE_CELLS__": f"{info['warehouse_cells']:,}", "__UMAP_CELLS__": f"{info['umap_cells']:,}"})
+    for key, value in fill.items():
+        text = text.replace(key, str(value))
+    return text
+
+
+def build_example_warehouse(bundle, payload, profiles=None):
+    """Write a small ZIP laid out like a Cytomining warehouse, JPEGs inside Parquet, no JSON.
+
+    Everything comes from the already-validated bundle (plotted-cell payload
+    and the copied assets) plus the packaged profile rows of the sample cells,
+    so the sample cannot drift from what the page serves and no private input
+    path is ever read. `profiles` is None or {"cellprofiler": path, "morphem": path}.
+    """
+    bundle = Path(bundle)
+    points = select_example_cells(payload["points"])
+    if not points:
+        raise ValueError("Example warehouse needs at least one plotted cell")
+    if profiles is not None and set(profiles) != {"cellprofiler", "morphem"}:
+        raise ValueError("Example profiles need both a CellProfiler and a MorphEm file")
+    tables = _example_tables(bundle, payload, points, profiles)
+    mask_cells = sum(MASK_CHANNEL in point["images"] for point in points)
+    lines = sorted({point["line"] for point in points})
+    info = {"cells": len(points), "lines": lines, "plate": payload["plate"], "run_id": payload["run_id"],
+            "warehouse_cells": payload["summary"]["warehouse_cells"], "umap_cells": payload["summary"]["umap_cells"],
+            "crop_size": payload["summary"]["crop_size"], "mask_cells": mask_cells,
+            "profiles": (tables[CELLPROFILER_TABLE], tables[MORPHEM_TABLE]) if profiles else None}
+    members = {}
+    for name in sorted(tables):
+        namespace, short = name.split(".")
+        metadata = {"warehouse_spec_version": WAREHOUSE_SPEC_VERSION, "table_name": name,
+                    "role": TABLE_ROLES[name], "join_keys": ",".join(TABLE_JOIN_KEYS)}
+        if profiles and TABLE_ROLES[name] == "profiles":
+            source = pq.read_schema(profiles["cellprofiler" if name == CELLPROFILER_TABLE else "morphem"]).metadata or {}
+            metadata.update({key: source[key.encode()].decode() for key in ("source_file", "source_sha256")
+                             if key.encode() in source})
+        tables[name] = tables[name].replace_schema_metadata(metadata)
+        members[f"{namespace}/{short}/part-0000.parquet"] = _parquet_bytes(tables[name])
+    members["README.md"] = _example_readme(info).encode()
+    target = bundle / EXAMPLE_WAREHOUSE_PATH
+    target.parent.mkdir(exist_ok=True)
+    with zipfile.ZipFile(target, "x") as archive:
+        for name, data in members.items():
+            member = zipfile.ZipInfo(f"{EXAMPLE_ROOT}/{name}", date_time=(1980, 1, 1, 0, 0, 0))
+            member.external_attr = 0o644 << 16
+            member.compress_type = zipfile.ZIP_STORED if name.endswith(".parquet") else zipfile.ZIP_DEFLATED
+            archive.writestr(member, data)
+    with zipfile.ZipFile(target) as archive:  # read the persisted archive back, not the input bytes
+        if archive.testzip() is not None or archive.namelist() != [f"{EXAMPLE_ROOT}/{n}" for n in members]:
+            raise ValueError("Example warehouse archive read-back mismatch")
+        for name, table in tables.items():
+            namespace, short = name.split(".")
+            stored = pq.read_table(io.BytesIO(archive.read(f"{EXAMPLE_ROOT}/{namespace}/{short}/part-0000.parquet")))
+            if not stored.equals(table) or stored.schema.metadata != table.schema.metadata:
+                raise ValueError(f"Example warehouse table differs after write: {name}")
+    if target.stat().st_size > EXAMPLE_MAX_BYTES:
+        raise ValueError(f"Example warehouse exceeds its {EXAMPLE_MAX_BYTES} byte budget")
+    images = sum(tables[CROPS_TABLE][column].drop_null().length() for column in JPEG_COLUMNS.values())
+    images += tables[SEGMENTATIONS_TABLE]["segmentation_jpeg"].drop_null().length()
+    return {"status": "bundled", "path": EXAMPLE_WAREHOUSE_PATH, "root": EXAMPLE_ROOT,
+            "bytes": target.stat().st_size, "sha256": sha256(target), "cells": len(points),
+            "cell_lines": len(lines), "images": images, "tables": len(tables),
+            "files": len(members), "mask_cells": mask_cells, "profiles": bool(profiles),
+            "spec_version": WAREHOUSE_SPEC_VERSION}
+
+
 def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
-                 allow_missing_images=False, web_dir=None, segmentation_index_path=None):
+                 allow_missing_images=False, web_dir=None, segmentation_index_path=None,
+                 example_profiles=None):
     """Build a new immutable static output with byte-identical, validated warehouse JPGs.
 
     A diagnostic coordinate-only build requires explicit opt-in and has no image
@@ -345,6 +745,10 @@ def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
     if segmentation_index_path is not None:
         payload["sources"]["segmentation_index"] = {
             "name": segmentation_index_path.name, "sha256": sha256(segmentation_index_path)}
+    if example_profiles is not None:
+        example_profiles = {name: Path(path) for name, path in example_profiles.items()}
+        for name, path in example_profiles.items():
+            payload["sources"][f"{name}_profiles"] = {"name": path.name, "sha256": sha256(path)}
     warehouse = Path(warehouse) if warehouse is not None else None
     available = warehouse is not None and warehouse.is_dir()
     if not available and not allow_missing_images:
@@ -388,6 +792,10 @@ def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
         payload["catalog"] = (build_catalog(staging, payload, assets) if available else {
             "status": "omitted", "reason": "Coordinate-only diagnostic; no complete image-asset catalog."
         })
+        payload["example_warehouse"] = (build_example_warehouse(
+            staging, payload, example_profiles) if available else {
+            "status": "omitted", "reason": "Coordinate-only diagnostic; no warehouse images to sample."
+        })
         web_dir = Path(web_dir) if web_dir else Path(__file__).parent / "web"
         template = (web_dir / "template.html").read_text()
         # Escape data for an HTML script raw-text element, not merely for JSON.
@@ -408,7 +816,8 @@ def build_report(*, umap_path, index_path, warehouse, output, plate, run_id,
         (staging / ".nojekyll").touch()
         manifest = {"schema_version": 1, "plate": plate, "run_id": run_id,
                     "sources": payload["sources"], "summary": payload["summary"],
-                    "images": payload["images"], "catalog": payload["catalog"], "assets": assets,
+                    "images": payload["images"], "catalog": payload["catalog"],
+                    "example_warehouse": payload["example_warehouse"], "assets": assets,
                     "index_sha256": sha256(staging / "index.html"),
                     "code_sha256": {p.name: sha256(p) for p in [Path(__file__),
                         web_dir / "template.html", web_dir / "style.css", web_dir / "app.js",
@@ -449,7 +858,8 @@ def main(argv=None):
     except (ValueError, OSError, KeyError, TypeError, duckdb.Error) as error:
         parser.exit(1, f"Report build failed: {error}\n")
     print(json.dumps({"output": str(args.output.resolve()), "summary": payload["summary"],
-                      "images": payload["images"], "catalog": payload["catalog"]}, indent=2))
+                      "images": payload["images"], "catalog": payload["catalog"],
+                      "example_warehouse": payload["example_warehouse"]}, indent=2))
     return 0
 
 

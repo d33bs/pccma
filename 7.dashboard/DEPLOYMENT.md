@@ -93,6 +93,19 @@ combined warehouse, that hash list and the new `segmentation_index.parquet`.
 The package includes the six base JPEGs per plotted cell and at most one mask
 JPEG where available. Review `summary.mask_cells` against `summary.umap_cells`
 before publishing; missing TIFFs are recorded, not replaced with guessed masks.
+The package also needs the plate's two normalized single-cell profiles, read-only
+and untouched (the plate files are several GB):
+`--cellprofiler-profiles .../single_cell_profiles/<plate>_sc_normalized.parquet`
+and `--morphem-profiles .../morphem_single_cell_profiles/<plate>_morphem_sc_normalized.parquet`.
+Only the rows of the example-warehouse sample cells (two per cell line) go into
+the archive, as `inputs/example_cellprofiler_profiles.parquet` and
+`inputs/example_morphem_profiles.parquet`, without the `Image_*` columns (original
+TIFF names and absolute paths). Each file records the original file name and its
+SHA-256 in its schema metadata, and the descriptor lists them under
+`profile_sources`. The current public pin still uses v3: stage and build accept
+that layout without profiles, and the public ZIP omits both profile tables and
+leaves the bounding boxes empty. A pin that declares profile inputs must include
+both files; stage rejects missing or undeclared profile files.
 Stage and build locally with the new descriptor before publishing a new release
 and updating `pilot-source.json`. Do not point the live site at a partial local
 preview by accident.

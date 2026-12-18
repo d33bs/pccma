@@ -25,6 +25,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 import build_report as report
 
@@ -35,8 +36,14 @@ INPUTS = {
     "segmentation_index": "inputs/segmentation_index.parquet",
     "warehouse": "warehouse",
     "source_hashes": "warehouse/jpg-sha256.txt.gz",
+    # Only the example-warehouse sample cells' rows of the plate's normalized single-cell profiles.
+    "cellprofiler_profiles": "inputs/example_cellprofiler_profiles.parquet",
+    "morphem_profiles": "inputs/example_morphem_profiles.parquet",
 }
-REQUIRED_FILES = frozenset(INPUTS[key] for key in ("umap", "crop_index", "segmentation_index", "source_hashes"))
+PROFILE_KEYS = {"cellprofiler": "cellprofiler_profiles", "morphem": "morphem_profiles"}
+BASE_INPUTS = {key: path for key, path in INPUTS.items() if key not in PROFILE_KEYS.values()}
+BASE_FILES = frozenset(path for key, path in BASE_INPUTS.items() if key != "warehouse")
+REQUIRED_FILES = BASE_FILES | frozenset(INPUTS[key] for key in PROFILE_KEYS.values())
 MAX_EXPANDED_BYTES = 950_000_000
 MAX_MEMBERS = 60_000
 CHUNK = 1024 * 1024
@@ -90,15 +97,20 @@ def load_config(path):
         raise ValueError("Archive sha256 must be 64 lowercase hex digits")
     if type(archive["bytes"]) is not int or not 0 < archive["bytes"] <= MAX_EXPANDED_BYTES:
         raise ValueError("Invalid archive bytes budget")
-    if config["inputs"] != INPUTS:
-        raise ValueError("Input paths must match the immutable pilot archive layout")
+    if config["inputs"] not in (BASE_INPUTS, INPUTS):
+        raise ValueError("Input paths must match the immutable pilot archive layout, with both profiles or neither")
+    required_files = _required_files(config)
     _keys(config["expected"], {"cells", "assets"}, "expected")
     expected = config["expected"]
     if (any(type(expected[k]) is not int or expected[k] <= 0 for k in expected)
             or not expected["cells"] * len(report.CHANNELS) <= expected["assets"] <= expected["cells"] * (len(report.CHANNELS) + 1)
-            or expected["assets"] + len(REQUIRED_FILES) > MAX_MEMBERS):
+            or expected["assets"] + len(required_files) > MAX_MEMBERS):
         raise ValueError("Expected counts must describe six base assets per cell and at most one mask JPEG per cell within member budget")
     return config
+
+
+def _required_files(config):
+    return REQUIRED_FILES if config["inputs"] == INPUTS else BASE_FILES
 
 
 def _no_symlinks(path):
@@ -226,7 +238,7 @@ def _read_exact(stream: gzip.GzipFile, count: int) -> bytes:
     return value
 
 
-def _read_archive(path, *, root=None, expected=None):
+def _read_archive(path, *, root=None, expected=None, required_files=REQUIRED_FILES):
     """Read raw USTAR headers, never extractall or implicit PAX/GNU extensions.
 
     Reading headers ourselves prevents tarfile's transparent extension handling
@@ -251,6 +263,8 @@ def _read_archive(path, *, root=None, expected=None):
                 break
             info = tarfile.TarInfo.frombuf(header, "utf-8", "strict")
             name = _member_name(info.name)
+            if name in REQUIRED_FILES - required_files:
+                raise ValueError(f"Unexpected profile member for this archive layout: {name}")
             if not info.isreg() or info.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
                 raise ValueError("Archive accepts regular files only (no links, directories or extensions)")
             if name in members:
@@ -288,7 +302,7 @@ def _read_archive(path, *, root=None, expected=None):
             if expected is not None and metadata != expected[name]:
                 raise ValueError(f"Archive source-byte read-back mismatch: {name}")
             members[name] = metadata
-    if not REQUIRED_FILES.issubset(members):
+    if not required_files.issubset(members):
         raise ValueError("Archive lacks required original input members")
     if expected is not None and set(members) != set(expected):
         raise ValueError("Archive read-back member set mismatch")
@@ -308,8 +322,14 @@ def _public_parquet(path, columns, work):
     return target, omitted
 
 
-def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, plate, run_id, output):
-    """Package public build inputs, verifying original images and unchanged report values."""
+def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, plate, run_id, output,
+            cellprofiler_profiles, morphem_profiles):
+    """Package public build inputs, verifying original images and unchanged report values.
+
+    The two plate profiles are read-only originals (often several GB). Only the
+    rows of the example-warehouse sample cells are archived, without the Image_*
+    columns, and each subset records the original's file name and SHA-256.
+    """
     _identifier(plate, "plate")
     _identifier(run_id, "run_id")
     output = _new_output(output)
@@ -321,6 +341,10 @@ def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, p
             raise ValueError(f"Original input basename must be {Path(name).name}; got {path.name}")
     original = {name: {"bytes": path.stat().st_size, "sha256": report.sha256(path)}
                 for name, path in sources.items()}
+    profile_originals = {key: _regular(path) for key, path in
+                         (("cellprofiler", cellprofiler_profiles), ("morphem", morphem_profiles))}
+    profile_sources = {key: {"name": path.name, "bytes": path.stat().st_size, "sha256": report.sha256(path)}
+                       for key, path in profile_originals.items()}
     payload, selected = _selection(umap, crop_index, segmentation_index, warehouse, plate=plate, run_id=run_id)
     hashes = _verify_jpegs(selected, source_hashes)
     sources.update(selected)
@@ -355,7 +379,17 @@ def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, p
                                       segmentation=report.read_segmentation(archive_sources[INPUTS["segmentation_index"]]))
         if checked != payload:
             raise ValueError("Public input projection changed report values or scope")
-        if len(sources) > MAX_MEMBERS or sum(m["bytes"] for m in metadata.values()) > MAX_EXPANDED_BYTES:
+        sample = report.select_example_cells(payload["points"])
+        for key, path in profile_originals.items():
+            subset = work / INPUTS[PROFILE_KEYS[key]].rpartition("/")[2]
+            table = report.example_profile_rows(path, sample, plate)
+            pq.write_table(table.replace_schema_metadata({
+                "source_file": profile_sources[key]["name"], "source_sha256": profile_sources[key]["sha256"]}),
+                subset, compression="zstd")
+            name = INPUTS[PROFILE_KEYS[key]]
+            archive_sources[name] = subset
+            metadata[name] = {"bytes": subset.stat().st_size, "sha256": report.sha256(subset)}
+        if len(archive_sources) > MAX_MEMBERS or sum(m["bytes"] for m in metadata.values()) > MAX_EXPANDED_BYTES:
             raise ValueError("Selected inputs exceed archive size/member budget")
         with partial.open("xb") as raw:
             with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as zipped:
@@ -380,6 +414,9 @@ def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, p
             expected = original[name] if name in original else metadata[name]
             if report.sha256(path) != expected["sha256"]:
                 raise ValueError(f"Source changed during packaging: {name}")
+        for key, path in profile_originals.items():
+            if report.sha256(path) != profile_sources[key]["sha256"]:
+                raise ValueError(f"Source changed during packaging: {path.name}")
         if report.sha256(partial) != archive_sha:
             raise ValueError("Full archive checksum read-back mismatch")
         _no_symlinks(output)
@@ -391,7 +428,10 @@ def package(*, umap, crop_index, segmentation_index, warehouse, source_hashes, p
             "inputs": dict(INPUTS), "expected": {"cells": len(payload["points"]), "assets": len(selected)},
             "members": len(metadata), "expanded_bytes": sum(m["bytes"] for m in metadata.values()),
             "summary": payload["summary"], "sources": original,
-            "archived_sources": {name: metadata[name] for name in original}, "omitted_columns": omitted}
+            "archived_sources": {name: metadata[name] for name in original}, "omitted_columns": omitted,
+            "profile_sources": profile_sources,
+            "example_profiles": {key: {"member": INPUTS[PROFILE_KEYS[key]],
+                                       **metadata[INPUTS[PROFILE_KEYS[key]]]} for key in PROFILE_KEYS}}
 
 
 class _HTTPSRedirects(HTTPRedirectHandler):
@@ -446,8 +486,9 @@ def stage(*, config, output, archive=None):
         _acquire_archive(config, packed, archive)
         extracted = work / "extracted"
         extracted.mkdir()
-        members = _read_archive(packed, root=extracted)
-        if len(members) - len(REQUIRED_FILES) != config["expected"]["assets"]:
+        required_files = _required_files(config)
+        members = _read_archive(packed, root=extracted, required_files=required_files)
+        if len(members) - len(required_files) != config["expected"]["assets"]:
             raise ValueError("Extracted asset count differs from expected count")
         _publish_directory(extracted, output)
     finally:
@@ -456,7 +497,7 @@ def stage(*, config, output, archive=None):
             "expanded_bytes": sum(m["bytes"] for m in members.values())}
 
 
-def _input_tree(root):
+def _input_tree(root, required_files):
     root = _no_symlinks(root)
     if not root.is_dir():
         raise ValueError("Extracted inputs root is missing")
@@ -471,7 +512,7 @@ def _input_tree(root):
             expanded += path.stat().st_size
             if len(files) > MAX_MEMBERS or expanded > MAX_EXPANDED_BYTES:
                 raise ValueError("Extracted inputs exceed size/member budget")
-    if not REQUIRED_FILES.issubset(files):
+    if not required_files.issubset(files):
         raise ValueError("Extracted inputs lack required original input members")
     return root, files
 
@@ -480,17 +521,20 @@ def build(*, config, inputs, output):
     """Check exact selected scope and original hashes, then build current web code."""
     config = load_config(config)
     output = _new_output(output)
-    root, files = _input_tree(inputs)
+    required_files = _required_files(config)
+    root, files = _input_tree(inputs, required_files)
+    example_profiles = ({key: root / INPUTS[member] for key, member in PROFILE_KEYS.items()}
+                        if config["inputs"] == INPUTS else None)
     umap, crop_index = root / INPUTS["umap"], root / INPUTS["crop_index"]
     segmentation_index = root / INPUTS["segmentation_index"]
     source_hashes = root / INPUTS["source_hashes"]
-    original = {name: report.sha256(root / name) for name in REQUIRED_FILES}
+    original = {name: report.sha256(root / name) for name in required_files}
     payload, selected = _selection(umap, crop_index, segmentation_index, root / INPUTS["warehouse"],
                                    plate=config["plate"], run_id=config["run_id"])
     counts = {"cells": len(payload["points"]), "assets": len(selected)}
     if counts != config["expected"]:
         raise ValueError(f"Prepared counts differ from expected counts: {counts} != {config['expected']}")
-    if files != REQUIRED_FILES | set(selected):
+    if files != required_files | set(selected):
         raise ValueError("Extracted JPEG member set differs from selected plotted pilot scope")
     hashes = _verify_jpegs(selected, source_hashes)
     work = Path(tempfile.mkdtemp(prefix=f".{output.name}.partial-", dir=output.parent))
@@ -499,7 +543,8 @@ def build(*, config, inputs, output):
         built = report.build_report(umap_path=umap, index_path=crop_index,
                                     warehouse=root / INPUTS["warehouse"], output=site,
                                     plate=config["plate"], run_id=config["run_id"],
-                                    segmentation_index_path=segmentation_index)
+                                    segmentation_index_path=segmentation_index,
+                                    example_profiles=example_profiles)
         if built["points"] != payload["points"] or built["summary"] != payload["summary"]:
             raise ValueError("Prepared scope changed during report build")
         manifest = json.loads((site / "manifest.json").read_text())
@@ -516,14 +561,16 @@ def build(*, config, inputs, output):
     finally:
         shutil.rmtree(work)
     return {"output": str(output), "plate": config["plate"], "run_id": config["run_id"],
-            "summary": built["summary"], "images": built["images"], "catalog": built["catalog"]}
+            "summary": built["summary"], "images": built["images"], "catalog": built["catalog"],
+            "example_warehouse": built["example_warehouse"]}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     packing = commands.add_parser("package", help="Package only original plotted pilot inputs")
-    for option in ("umap", "crop-index", "segmentation-index", "warehouse", "source-hashes", "output"):
+    for option in ("umap", "crop-index", "segmentation-index", "warehouse", "source-hashes", "output",
+                   "cellprofiler-profiles", "morphem-profiles"):
         packing.add_argument(f"--{option}", type=Path, required=True)
     for option in ("plate", "run-id"):
         packing.add_argument(f"--{option}", required=True)

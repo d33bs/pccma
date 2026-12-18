@@ -74,6 +74,19 @@ def pilot(tmp_path):
     }])
     segmentation_path = source / Path(pages.INPUTS["segmentation_index"]).name
     segmentation.to_parquet(segmentation_path)
+    # Whole-plate-style profiles: the plotted cell, an unplotted one, and private Image_* columns.
+    keys = {key: row[key] for key in pages.report.OBJECT_KEY}
+    profile_rows = [keys, dict(keys, Metadata_Nuclei_Number_Object_Number=9, Metadata_Cells_Number_Object_Number=8)]
+    cellprofiler_path = source / f"{PLATE}_sc_normalized.parquet"
+    morphem_path = source / f"{PLATE}_morphem_sc_normalized.parquet"
+    pd.DataFrame(profile_rows).assign(
+        Metadata_cell_line="DAOY", Nuclei_AreaShape_Area=[1.5, 2.5],
+        Image_PathName_OrigDNA="/private/lab/share/plate", Image_FileName_OrigDNA="secret.tiff",
+    ).to_parquet(cellprofiler_path, index=False)
+    pd.DataFrame(profile_rows).assign(
+        Metadata_cell_line="DAOY", Nucleocentric_MorphEm_Feature0_DNA=[.5, .25],
+        Image_PathName_OrigDNA="/private/lab/share/plate",
+    ).to_parquet(morphem_path, index=False)
     hashes = warehouse / "jpg-sha256.txt.gz"
     lines = [f"{digest(warehouse / row[column])}  {row[column]}\n"
              for column in pages.report.PATH_COLUMNS.values()]
@@ -85,7 +98,8 @@ def pilot(tmp_path):
     (warehouse / "old.duckdb").write_bytes(b"not an input")
     return {"umap": umap_path, "crop_index": index_path, "segmentation_index": segmentation_path,
             "warehouse": warehouse, "source_hashes": hashes, "plate": PLATE, "run_id": RUN,
-            "output": tmp_path / "pilot-inputs.tar.gz"}
+            "output": tmp_path / "pilot-inputs.tar.gz",
+            "cellprofiler_profiles": cellprofiler_path, "morphem_profiles": morphem_path}
 
 
 def make_config(tmp_path, archive, *, expected=None):
@@ -128,7 +142,7 @@ def test_real_cli_package_stage_build_uses_current_web_and_original_sources(pilo
     descriptor = run_cli(DASHBOARD / "pages.py", ["package", *sum(
         (["--" + key.replace("_", "-"), value] for key, value in pilot.items()), [])], tmp_path)
     assert descriptor["expected"] == {"cells": 1, "assets": 6}
-    assert descriptor["members"] == 10
+    assert descriptor["members"] == 12
     assert descriptor["archive"] == {"sha256": digest(pilot["output"]), "bytes": pilot["output"].stat().st_size}
     assert descriptor["inputs"] == pages.INPUTS
     assert descriptor["summary"]["excluded_umap_rows"] == 1
@@ -137,7 +151,7 @@ def test_real_cli_package_stage_build_uses_current_web_and_original_sources(pilo
     extracted = tmp_path / "staged inputs"
     stage_metadata = run_cli(DASHBOARD / "pages.py", ["stage", "--config", config,
                              "--archive", pilot["output"], "--output", extracted], tmp_path)
-    assert stage_metadata["members"] == 10
+    assert stage_metadata["members"] == 12
     for key in ("umap", "crop_index", "segmentation_index", "source_hashes"):
         assert (extracted / pages.INPUTS[key]).read_bytes() == pilot[key].read_bytes()
     # Build from a fresh copy of current source; modify web AFTER packaging.
@@ -157,6 +171,10 @@ def test_real_cli_package_stage_build_uses_current_web_and_original_sources(pilo
     assert result["summary"] == descriptor["summary"]
     assert result["images"]["files"] == 6
     assert result["catalog"]["status"] == "bundled"
+    assert result["example_warehouse"]["status"] == "bundled"
+    assert (result["example_warehouse"]["tables"], result["example_warehouse"]["profiles"]) == (5, True)
+    assert result["example_warehouse"]["path"] == "data/pccma-example-warehouse.zip"
+    assert (site / result["example_warehouse"]["path"]).stat().st_size == result["example_warehouse"]["bytes"]
     manifest = json.loads((site / "manifest.json").read_text())
     assert manifest["code_sha256"]["app.js"] == digest(checkout / "web/app.js")
     for label in ("umap", "crop_index", "segmentation_index"):
@@ -210,6 +228,35 @@ def test_public_snapshot_omits_unused_private_paths_without_changing_report(pilo
     assert private not in (site / "index.html").read_text()
 
 
+def test_package_archives_only_the_sample_cells_profile_rows(packed, tmp_path):
+    pilot, descriptor, _ = packed
+    originals = {key: digest(pilot[key]) for key in ("cellprofiler_profiles", "morphem_profiles")}
+    with tarfile.open(pilot["output"], "r:gz") as archive:
+        raw = {member.name: archive.extractfile(member).read() for member in archive.getmembers()}
+    assert b"/private/lab/share" not in b"".join(raw.values()) and b"secret.tiff" not in b"".join(raw.values())
+    for key, member in (("cellprofiler", pages.INPUTS["cellprofiler_profiles"]), ("morphem", pages.INPUTS["morphem_profiles"])):
+        table = pd.read_parquet(io.BytesIO(raw[member]))
+        assert len(table) == 1 and not [c for c in table.columns if c.startswith("Image_")]
+        assert table["Metadata_Nuclei_Number_Object_Number"].tolist() == [3]
+        import pyarrow.parquet as pq
+        metadata = pq.read_schema(io.BytesIO(raw[member])).metadata
+        source = pilot[f"{key}_profiles"]
+        assert metadata[b"source_file"].decode() == source.name
+        assert metadata[b"source_sha256"].decode() == digest(source) == descriptor["profile_sources"][key]["sha256"]
+        assert descriptor["example_profiles"][key]["sha256"] == hashlib.sha256(raw[member]).hexdigest()
+        assert digest(source) == originals[f"{key}_profiles"], "the original profile is never modified"
+    assert pd.read_parquet(io.BytesIO(raw[pages.INPUTS["cellprofiler_profiles"]]))["Nuclei_AreaShape_Area"].tolist() == [1.5]
+    assert pd.read_parquet(io.BytesIO(raw[pages.INPUTS["morphem_profiles"]]))["Nucleocentric_MorphEm_Feature0_DNA"].tolist() == [.5]
+
+
+def test_package_refuses_a_profile_that_lacks_a_plotted_cell(pilot):
+    frame = pd.read_parquet(pilot["morphem_profiles"]).iloc[[1]]
+    frame.to_parquet(pilot["morphem_profiles"], index=False)
+    with pytest.raises(ValueError, match="exactly one profile row"):
+        pages.package(**pilot)
+    assert not pilot["output"].exists()
+
+
 def test_archive_is_deterministic_sorted_regular_only_and_byte_verified(packed, tmp_path):
     pilot, descriptor, _ = packed
     second = tmp_path / "second.tar.gz"
@@ -220,7 +267,7 @@ def test_archive_is_deterministic_sorted_regular_only_and_byte_verified(packed, 
         members = archive.getmembers()
         names = [m.name for m in members]
         assert names == sorted(names)
-        assert len(names) == len(set(names)) == 10
+        assert len(names) == len(set(names)) == 12
         assert set(names) == pages.REQUIRED_FILES | {
             "warehouse/" + str(p.relative_to(pilot["warehouse"])) for p in pilot["warehouse"].rglob("*.jpg")}
         for member in members:
@@ -228,6 +275,8 @@ def test_archive_is_deterministic_sorted_regular_only_and_byte_verified(packed, 
             assert member.mtime == member.uid == member.gid == 0
             assert member.uname == member.gname == ""
             assert member.mode == 0o644
+            if member.name in {pages.INPUTS[key] for key in pages.PROFILE_KEYS.values()}:
+                continue  # checked in test_package_archives_only_the_sample_cells_profile_rows
             assert archive.extractfile(member).read() == (
                 pilot[{pages.INPUTS["umap"]: "umap", pages.INPUTS["crop_index"]: "crop_index",
                        pages.INPUTS["segmentation_index"]: "segmentation_index",
@@ -282,6 +331,40 @@ def member(name, body=b"x", *, kind=tarfile.REGTYPE, size=None):
     info.size = len(body) if size is None else size
     info.linkname = "../../escape"
     return info, body
+
+
+def test_stage_and_build_with_public_archive_layout(packed, tmp_path):
+    pilot, _, config_path = packed
+    with tarfile.open(pilot["output"], "r:gz") as archive:
+        members = []
+        for info in archive:
+            if info.name in pages.REQUIRED_FILES - pages.BASE_FILES:
+                continue
+            stream = archive.extractfile(info)
+            assert stream is not None
+            with stream:
+                members.append(member(info.name, stream.read()))
+    base_archive = hostile_archive(tmp_path, members)
+    config = json.loads(config_path.read_text())
+    config["archive"].update(sha256=digest(base_archive), bytes=base_archive.stat().st_size)
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="lacks required original input"):
+        pages.stage(config=config_path, output=tmp_path / "missing-profiles", archive=base_archive)
+    config["inputs"] = dict(pages.BASE_INPUTS)
+    config_path.write_text(json.dumps(config))
+    extracted = tmp_path / "public-inputs"
+    assert pages.stage(config=config_path, output=extracted, archive=base_archive)["members"] == 10
+    result = pages.build(config=config_path, inputs=extracted, output=tmp_path / "public-site")
+    assert (result["example_warehouse"]["tables"], result["example_warehouse"]["profiles"]) == (3, False)
+
+    config["archive"].update(sha256=digest(pilot["output"]), bytes=pilot["output"].stat().st_size)
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="Unexpected profile member"):
+        pages.stage(config=config_path, output=tmp_path / "unexpected-profiles", archive=pilot["output"])
+    config["inputs"]["cellprofiler_profiles"] = pages.INPUTS["cellprofiler_profiles"]
+    config_path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="both profiles or neither"):
+        pages.load_config(config_path)
 
 
 @pytest.mark.parametrize("name", [
@@ -504,7 +587,7 @@ def test_streamed_network_download_retries_twice_and_checks_redirects(packed, tm
 
     monkeypatch.setattr(pages, "build_opener", lambda handler: Opener())
     result = pages.stage(config=config, output=tmp_path / "network-stage")
-    assert result["members"] == 10
+    assert result["members"] == 12
     assert len(calls) == 3
     assert all(call == ("https://example.invalid/pilot-inputs.tar.gz", 30, "identity") for call in calls)
     assert reads and all(0 < size <= pages.CHUNK for size in reads)
@@ -682,5 +765,5 @@ def test_download_retries_after_partial_stream_without_reusing_bytes(packed, tmp
     output = tmp_path / "retried-stage"
     result = pages.stage(config=config, output=output)
     assert len(attempts) == 3
-    assert result["members"] == 10
+    assert result["members"] == 12
     assert (output / pages.INPUTS["umap"]).read_bytes() == pilot["umap"].read_bytes()

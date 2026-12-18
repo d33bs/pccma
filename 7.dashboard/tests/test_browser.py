@@ -282,3 +282,54 @@ def test_header_shows_logo_top_left_with_content_summary(browser, origin, site):
             < mobile.locator("h1").bounding_box()["y"])  # stacked above the title on phones
     assert mobile.evaluate("document.documentElement.scrollWidth <= innerWidth")
     mobile.close()
+
+
+def test_header_offers_example_warehouse_download_without_crowding_the_header(browser, origin, site, tmp_path):
+    import hashlib
+    import zipfile
+
+    _, payload = site
+    entry = payload["example_warehouse"]
+    desktop = browser.new_page(viewport={"width": 1440, "height": 900}, accept_downloads=True)
+    desktop.goto(origin + "/pccma/report/", wait_until="load")
+    button = desktop.locator("#example-warehouse-link")
+    expect(button).to_be_visible()
+    expect(button).to_have_text("Download example data warehouse")
+    expect(desktop.locator("#example-warehouse-note")).to_contain_text("3 cells · images, outlines")
+    summary, header = desktop.locator("#summary").bounding_box(), desktop.locator(".page-header").bounding_box()
+    box = button.bounding_box()
+    assert box["y"] >= summary["y"] + summary["height"], (box, summary)  # below the counts, not over them
+    assert box["x"] + box["width"] <= header["x"] + header["width"], (box, header)  # inside the header
+    assert desktop.locator("#plot").bounding_box()["y"] < 560, "button must not push the plot below a laptop fold"
+    with desktop.expect_download() as download:
+        button.click()
+    saved = Path(download.value.path())
+    assert download.value.suggested_filename == "pccma-example-warehouse.zip"
+    assert hashlib.sha256(saved.read_bytes()).hexdigest() == entry["sha256"]
+    with zipfile.ZipFile(saved) as archive:
+        assert archive.testzip() is None
+        assert "pccma-example-warehouse/images/image_crops/part-0000.parquet" in archive.namelist()
+    desktop.close()
+    mobile = browser.new_page(viewport={"width": 390, "height": 844})
+    mobile.goto(origin + "/pccma/report/", wait_until="load")
+    expect(mobile.locator("#example-warehouse-link")).to_be_visible()
+    assert mobile.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    mobile.close()
+
+
+def test_example_warehouse_button_is_hidden_without_a_bundled_archive(browser, origin, tables, tmp_path):
+    umap, index = tables
+    warehouse = tmp_path / "warehouse"
+    for column in builder().PATH_COLUMNS.values():
+        target = warehouse / index.iloc[0][column]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB" if column == "composite" else "L", (224, 224), 80).save(target, "JPEG")
+    umap.to_parquet(tmp_path / "umap.parquet")
+    index.to_parquet(tmp_path / "index.parquet")
+    builder().build_report(umap_path=tmp_path / "umap.parquet", index_path=tmp_path / "index.parquet",
+                           warehouse=None, output=tmp_path / "diagnostic", plate="P1", run_id="diagnostic",
+                           allow_missing_images=True)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.goto(origin + "/diagnostic/", wait_until="load")
+    expect(page.locator("#example-warehouse")).to_be_hidden()
+    page.close()

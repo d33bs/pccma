@@ -212,8 +212,10 @@ def test_unavailable_warehouse_requires_explicit_diagnostic_opt_in(build_inputs)
     assert payload["images"]["files"] == 0
     assert payload["catalog"]["status"] == "omitted"
     assert "diagnostic" in payload["catalog"]["reason"]
+    assert payload["example_warehouse"]["status"] == "omitted"
     manifest = json.loads((build_inputs["output"] / "manifest.json").read_text())
     assert manifest["catalog"] == payload["catalog"]
+    assert manifest["example_warehouse"] == payload["example_warehouse"]
     assert not (build_inputs["output"] / "data").exists()
     assert all(point["images"] == {} for point in payload["points"])
     assert not (build_inputs["output"] / "assets").exists()
@@ -413,3 +415,221 @@ def test_catalog_bytes_count_toward_entire_site_budget(build_inputs, monkeypatch
     assert not site.with_name(".too-large.partial").exists()
 
 
+
+
+def test_select_example_cells_is_balanced_deterministic_and_prefers_full_masks():
+    module = builder()
+    points = [{"id": f"{line}-{n}", "line": line, "mask_status": status}
+              for line in ("B", "A") for n, status in enumerate(["cells_only", "both", "both", "nuclei_only"])]
+    points.append({"id": "C-0", "line": "C"})  # no mask information at all
+    chosen = module.select_example_cells(points)
+    assert [p["id"] for p in chosen] == ["A-1", "A-2", "B-1", "B-2", "C-0"]
+    assert module.select_example_cells(list(reversed(points))) == chosen
+    assert [p["id"] for p in module.select_example_cells(points, per_line=1)] == ["A-1", "B-1", "C-0"]
+
+
+ROLES = {"images.image_crops": "image_crops", "images.cell_segmentations": "annotations",
+         "embeddings.cells_umap_by_cancer_group": "embeddings",
+         "profiles.cellprofiler_single_cell_normalized": "profiles",
+         "profiles.morphem_single_cell_normalized": "profiles"}
+CELL = "P1_C03_f01_nuc0003_cell0002"
+BOX_COLUMNS = [f"Metadata_{c}_AreaShape_BoundingBox{b}_{a}" for c in ("Nuclei", "Cells")
+               for b in ("Minimum", "Maximum") for a in ("X", "Y")]
+
+
+def assert_warehouse_layout(root, expected):
+    """Namespace/table folders, canonical names and roles in the Parquet's own metadata (no JSON file)."""
+    import pyarrow.parquet as pq
+
+    found = {}
+    for path in sorted(root.glob("*/*/part-*.parquet")):
+        metadata = {key.decode(): value.decode() for key, value in pq.read_schema(path).metadata.items()}
+        namespace, table = path.parent.parent.name, path.parent.name
+        assert metadata["table_name"] == f"{namespace}.{table}"  # <warehouse_root>/<namespace>/<table>/
+        assert metadata["warehouse_spec_version"] == "0.1.0"
+        assert set(metadata["join_keys"].split(",")) <= set(pq.read_schema(path).names)
+        found[metadata["table_name"]] = metadata["role"]
+    assert found == {name: ROLES[name] for name in expected}
+    return found
+
+
+def object_key(**changes):
+    return {"Metadata_Plate": "P1", "Metadata_Well": "C03", "Metadata_Site": 1, "Metadata_ImageNumber": 7,
+            "Metadata_Nuclei_Number_Object_Number": 3, "Metadata_Cells_Number_Object_Number": 2, **changes}
+
+
+@pytest.fixture
+def plate_profiles(tmp_path):
+    """Whole-plate-style profiles: extra cells, another plate, and private Image_* columns."""
+    rows = [object_key(Metadata_Nuclei_Number_Object_Number=9, Metadata_Cells_Number_Object_Number=8),
+            object_key(), object_key(Metadata_Plate="OTHER"), object_key(Metadata_ImageNumber=8)]
+    cellprofiler = pd.DataFrame(rows).assign(
+        Metadata_cell_line="DAOY", Nuclei_AreaShape_Area=[1.5, 2.5, 3.5, 4.5], Cells_AreaShape_Area=[5., 6., 7., 8.],
+        Image_FileName_OrigDNA="secret.tiff", Image_PathName_OrigDNA="/private/lab/share/plate")
+    morphem = pd.DataFrame(rows).assign(
+        Metadata_cell_line="DAOY", Nucleocentric_MorphEm_Feature0_DNA=[.1, .2, .3, .4],
+        Nucleocentric_MorphEm_Feature1_DNA=[1., 2., 3., 4.], Image_PathName_OrigDNA="/private/lab/share/plate",
+        **{name: [10 + n, 11 + n, 12 + n, 13 + n] for n, name in enumerate(BOX_COLUMNS)})
+    paths = {"cellprofiler": tmp_path / "BR_sc_normalized.parquet", "morphem": tmp_path / "BR_morphem_sc_normalized.parquet"}
+    cellprofiler.to_parquet(paths["cellprofiler"], index=False)
+    morphem.to_parquet(paths["morphem"], index=False)
+    return paths
+
+
+@pytest.fixture
+def example_profiles(plate_profiles, tmp_path):
+    """The packaged form: only the sample cells' rows, Image_* columns gone, source named in metadata."""
+    import pyarrow.parquet as pq
+
+    module = builder()
+    points = [{"well": "C03", "site": 1, "image": 7, "nucleus": 3, "cell": 2}]
+    packaged = {}
+    for name, source in plate_profiles.items():
+        table = module.example_profile_rows(source, points, "P1")
+        packaged[name] = tmp_path / f"example_{name}.parquet"
+        pq.write_table(table.replace_schema_metadata({"source_file": source.name, "source_sha256": "ab" * 32}),
+                       packaged[name])
+    return packaged
+
+
+def test_example_profile_rows_reads_only_the_sample_cells_without_image_columns(plate_profiles):
+    import pyarrow.parquet as pq
+
+    module = builder()
+    points = [{"well": "C03", "site": 1, "image": 7, "nucleus": 3, "cell": 2}]
+    table = module.example_profile_rows(plate_profiles["cellprofiler"], points, "P1")
+    assert table.num_rows == 1
+    assert table["Nuclei_AreaShape_Area"].to_pylist() == [2.5]  # not the unplotted, other-plate or other-image rows
+    assert not [name for name in table.column_names if name.startswith("Image_")]
+    assert {"Metadata_cell_line", "Cells_AreaShape_Area"} <= set(table.column_names)
+    with pytest.raises(ValueError, match="exactly one profile row"):
+        module.example_profile_rows(plate_profiles["cellprofiler"], points + [dict(points[0], cell=99)], "P1")
+    duplicated = plate_profiles["cellprofiler"].with_name("dup.parquet")
+    frame = pd.read_parquet(plate_profiles["cellprofiler"])
+    pd.concat([frame, frame.iloc[[1]]]).to_parquet(duplicated, index=False)
+    with pytest.raises(ValueError, match="exactly one profile row"):
+        module.example_profile_rows(duplicated, points, "P1")
+    assert pq.read_schema(plate_profiles["cellprofiler"]).names != table.column_names
+
+
+def test_example_warehouse_zip_has_spec_layout_with_jpegs_inside_parquet_and_no_json(
+        build_inputs, tmp_path, monkeypatch):
+    import zipfile
+
+    import pyarrow.parquet as pq
+
+    index = pd.read_parquet(build_inputs["index_path"])
+    index["Source_TIFF_path"] = "/private/lab/share/plate.tiff"  # must never reach the download
+    index.to_parquet(build_inputs["index_path"])
+    payload = builder().build_report(**build_inputs)
+    site = build_inputs["output"]
+    entry = payload["example_warehouse"]
+    manifest = json.loads((site / "manifest.json").read_text())
+    assert manifest["example_warehouse"] == entry
+    archive = site / entry["path"]
+    assert entry["path"] == "data/pccma-example-warehouse.zip"
+    assert entry["bytes"] == archive.stat().st_size > 0
+    assert entry["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert (entry["cells"], entry["cell_lines"], entry["images"], entry["tables"], entry["profiles"]) == (
+        1, 1, 6, 3, False)
+    with zipfile.ZipFile(archive) as zipped:
+        assert zipped.testzip() is None
+        names = zipped.namelist()
+        assert not [name for name in names if name.endswith((".jpg", ".jpeg", ".json"))], "no loose JPEGs or JSON"
+        zipped.extractall(tmp_path / "unzipped")
+    root = tmp_path / "unzipped/pccma-example-warehouse"
+    assert sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()) == [
+        "README.md", "embeddings/cells_umap_by_cancer_group/part-0000.parquet",
+        "images/cell_segmentations/part-0000.parquet", "images/image_crops/part-0000.parquet"]
+    assert_warehouse_layout(root, ["images.image_crops", "images.cell_segmentations",
+                                   "embeddings.cells_umap_by_cancer_group"])
+    # The stored image bytes are exactly the bytes the page serves.
+    crops = pq.read_table(root / "images/image_crops/part-0000.parquet").to_pylist()
+    assert len(crops) == 1
+    row = crops[0]
+    assert row["object_id"] == CELL and row["image_id"] == "P1_C03_f01"
+    assert row["dataset_id"] == "pilot" and row["image_codec"] == "jpeg" and row["crop_size"] == 224
+    assert row["Metadata_Nuclei_Location_Center_X"] == 12.1234567890123
+    assert not {"segmentation_jpeg", "mask_status"} & set(row), "segmentations have their own table"
+    for channel in ["composite", "DNA", "ER", "RNA", "AGP", "Mito"]:
+        served = (site / "assets/crops/P1/DAOY/C03/f01" / f"P1_C03_f01_nuc0003_cell0002_{channel}.jpg").read_bytes()
+        assert row[f"{channel}_jpeg"] == served
+    segmentation = pq.read_table(root / "images/cell_segmentations/part-0000.parquet").to_pylist()
+    assert [(r["object_id"], r["mask_status"], r["segmentation_jpeg"]) for r in segmentation] == [(CELL, None, None)]
+    assert all(r[name] is None for r in segmentation for name in BOX_COLUMNS), "no profiles, so no boxes"
+    umap = pq.read_table(root / "embeddings/cells_umap_by_cancer_group/part-0000.parquet").to_pylist()
+    assert [(r["object_id"], r["umap_1"], r["umap_2"], r["cancer_group"]) for r in umap] == [
+        (CELL, 1.25, -2.5, "Medulloblastoma")]
+    everything = b"".join(path.read_bytes() for path in root.rglob("*") if path.is_file())
+    for private in (b"/private/lab/share", str(tmp_path).encode(), b"Source_TIFF_path"):
+        assert private not in everything
+    # Every Python snippet in the README must run against the extracted folder.
+    readme = (root / "README.md").read_text()
+    assert "without profile inputs" in readme
+    snippets = re.findall(r"```python\n(.*?)```", readme, re.S)
+    assert len(snippets) == 2
+    monkeypatch.chdir(root)
+    namespace = {}
+    exec(snippets[0].replace(".show()", ".fetchall()").replace("duckdb.sql(", "result = duckdb.sql(", 1), namespace)
+    exec(snippets[1], {})
+    assert namespace["result"] == [(CELL, "DAOY", None, len(row["DNA_jpeg"]), "Medulloblastoma", 1.25, -2.5)]
+
+
+def test_example_warehouse_adds_profiles_and_cellprofiler_boxes_for_exactly_the_sample_cells(
+        build_inputs, example_profiles, plate_profiles, tmp_path, monkeypatch):
+    import zipfile
+
+    import pyarrow.parquet as pq
+
+    payload = builder().build_report(**build_inputs, example_profiles=example_profiles)
+    site = build_inputs["output"]
+    entry = payload["example_warehouse"]
+    assert (entry["tables"], entry["profiles"], entry["files"]) == (5, True, 6)
+    assert payload["sources"]["cellprofiler_profiles"]["name"] == "example_cellprofiler.parquet"
+    assert json.loads((site / "manifest.json").read_text())["sources"] == payload["sources"]
+    with zipfile.ZipFile(site / entry["path"]) as zipped:
+        assert not [name for name in zipped.namelist() if name.endswith(".json")]
+        zipped.extractall(tmp_path / "unzipped")
+    root = tmp_path / "unzipped/pccma-example-warehouse"
+    assert_warehouse_layout(root, list(ROLES))
+    cellprofiler = pq.read_table(root / "profiles/cellprofiler_single_cell_normalized/part-0000.parquet")
+    morphem = pq.read_table(root / "profiles/morphem_single_cell_normalized/part-0000.parquet")
+    assert cellprofiler.column_names[:3] == ["dataset_id", "image_id", "object_id"]
+    assert cellprofiler.to_pylist()[0]["object_id"] == CELL and cellprofiler.num_rows == 1
+    assert cellprofiler["Nuclei_AreaShape_Area"].to_pylist() == [2.5]  # its own row, normalized values untouched
+    assert morphem["Nucleocentric_MorphEm_Feature1_DNA"].to_pylist() == [2.]
+    assert not [name for table in (cellprofiler, morphem) for name in table.column_names if name.startswith("Image_")]
+    metadata = pq.read_schema(root / "profiles/cellprofiler_single_cell_normalized/part-0000.parquet").metadata
+    assert metadata[b"source_file"] == b"BR_sc_normalized.parquet" and metadata[b"source_sha256"] == b"ab" * 32
+    # CellProfiler's bounding boxes come from the profile and land in the segmentation table.
+    segmentation = pq.read_table(root / "images/cell_segmentations/part-0000.parquet").to_pylist()[0]
+    assert [segmentation[name] for name in BOX_COLUMNS] == [11 + n for n in range(len(BOX_COLUMNS))]
+    everything = b"".join(path.read_bytes() for path in root.rglob("*") if path.is_file())
+    assert b"/private/lab/share" not in everything and b"secret.tiff" not in everything
+    readme = (root / "README.md").read_text()
+    assert "without profile inputs" not in readme and "profiles/morphem_single_cell_normalized" in readme
+    snippets = re.findall(r"```python\n(.*?)```", readme, re.S)
+    assert len(snippets) == 3
+    monkeypatch.chdir(root)
+    namespace = {}
+    exec(snippets[2].replace(".show()", ".fetchall()").replace("duckdb.sql(", "result = duckdb.sql(", 1), namespace)
+    assert namespace["result"] == [(CELL, 2.5, 0.2)]  # the README names the first CellProfiler and MorphEm columns
+
+
+def test_example_warehouse_rejects_profiles_that_do_not_match_the_sample(build_inputs, example_profiles):
+    other = pd.read_parquet(example_profiles["morphem"])
+    other["Metadata_Cells_Number_Object_Number"] = 99
+    other.to_parquet(example_profiles["morphem"], index=False)
+    with pytest.raises(ValueError, match="exactly one profile row"):
+        builder().build_report(**build_inputs, example_profiles=example_profiles)
+    assert not build_inputs["output"].exists()
+    with pytest.raises(ValueError, match="both a CellProfiler and a MorphEm"):
+        builder().build_report(**build_inputs, example_profiles={"cellprofiler": example_profiles["cellprofiler"]})
+
+
+def test_example_warehouse_over_budget_fails_before_publication(build_inputs, monkeypatch):
+    module = builder()
+    monkeypatch.setattr(module, "EXAMPLE_MAX_BYTES", 10)
+    with pytest.raises(ValueError, match="byte budget"):
+        module.build_report(**build_inputs)
+    assert not build_inputs["output"].exists()

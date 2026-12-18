@@ -2,7 +2,9 @@
 
 Set PCCMA_DASHBOARD_BUNDLE to a complete build directory. These tests read the
 original warehouse hash list from the local pilot cache, but never require SSH
-or modify the bundle. Optional screenshots/evidence go to PCCMA_DASHBOARD_EVIDENCE.
+or modify the bundle. Set PCCMA_DASHBOARD_CONFIG to the matching pin when
+checking a local archive instead of the checked-in public one. Optional
+screenshots/evidence go to PCCMA_DASHBOARD_EVIDENCE.
 """
 
 import gzip
@@ -312,3 +314,90 @@ def test_real_pilot_mixes_grayscale_for_hover_and_pin_and_serves_catalog(
     assert not errors
     page.close()
 
+
+
+def test_real_pilot_example_warehouse_is_a_small_json_free_warehouse(real_pilot, browser, origin, tmp_path):  # noqa: F811
+    import io
+    import zipfile
+
+    import pyarrow.parquet as pq
+
+    bundle, payload, manifest = real_pilot
+    config_path = Path(os.environ.get("PCCMA_DASHBOARD_CONFIG", Path(__file__).parents[1] / "pilot-source.json"))
+    config = json.loads(config_path.expanduser().read_text())
+    assert (config["plate"], config["run_id"]) == (payload["plate"], payload["run_id"])
+    with_profiles = {"cellprofiler_profiles", "morphem_profiles"} <= config["inputs"].keys()
+    entry = manifest["example_warehouse"]
+    assert entry["status"] == "bundled" and entry["path"] == "data/pccma-example-warehouse.zip"
+    lines = {point["line"] for point in payload["points"]}
+    assert (entry["cells"], entry["cell_lines"], entry["profiles"]) == (2 * len(lines), len(lines), with_profiles)
+    assert entry["bytes"] < 10_000_000, "The example is meant to be a quick download"
+    archive = bundle / entry["path"]
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == entry["sha256"]
+    assets = {asset["path"].removeprefix("assets/"): asset["sha256"] for asset in manifest["assets"]}
+    root = "pccma-example-warehouse/"
+    tables = {"images/image_crops": "image_crops", "images/cell_segmentations": "annotations",
+              "embeddings/cells_umap_by_cancer_group": "embeddings"}
+    profile_tables = ("profiles/cellprofiler_single_cell_normalized", "profiles/morphem_single_cell_normalized")
+    if with_profiles:
+        tables.update(dict.fromkeys(profile_tables, "profiles"))
+    assert entry["tables"] == len(tables)
+    with zipfile.ZipFile(archive) as zipped:
+        assert zipped.testzip() is None
+        names = zipped.namelist()
+        assert not [name for name in names if name.endswith((".jpg", ".json"))], "no loose JPEGs or JSON"
+        assert sorted(name.removeprefix(root) for name in names) == sorted(
+            ["README.md"] + [f"{table}/part-0000.parquet" for table in tables])
+        data = {table: pq.read_table(io.BytesIO(zipped.read(f"{root}{table}/part-0000.parquet")))
+                for table in tables}
+        blob = b"".join(zipped.read(name) for name in names)
+    for table, role in tables.items():
+        metadata = data[table].schema.metadata
+        assert (metadata[b"table_name"].decode(), metadata[b"role"].decode()) == (table.replace("/", "."), role)
+        assert data[table].num_rows == entry["cells"]
+        assert data[table].column_names[:3] == ["dataset_id", "image_id", "object_id"]
+    for private in (b"/Users/", b"bandicoot", b".tiff", b"PathName", b"FileName"):
+        assert private not in blob, private
+    if with_profiles:
+        for table in profile_tables:
+            assert not [name for name in data[table].column_names if name.startswith("Image_")]
+            assert data[table].schema.metadata[b"source_file"].decode().startswith("BR00150695_")
+            assert re.fullmatch(rb"[0-9a-f]{64}", data[table].schema.metadata[b"source_sha256"])
+        assert sum(name.startswith("Nucleocentric_MorphEm_Feature") for name in
+                   data[profile_tables[1]].column_names) == 1920
+    ids = {table: data[table]["object_id"].to_pylist() for table in tables}
+    assert len({tuple(value) for value in ids.values()}) == 1 and len(set(ids["images/image_crops"])) == entry["cells"]
+    points = {point["id"]: point for point in payload["points"]}
+    crops = data["images/image_crops"].to_pylist()
+    served = 0
+    for row in crops:
+        point = points[row["object_id"]]
+        for channel, url in point["images"].items():
+            if channel == "segmentation":
+                continue
+            assert hashlib.sha256(row[f"{channel}_jpeg"]).hexdigest() == assets[unquote(url).removeprefix("assets/")]
+            served += 1
+    for row in data["images/cell_segmentations"].to_pylist():
+        url = points[row["object_id"]]["images"]["segmentation"]
+        assert hashlib.sha256(row["segmentation_jpeg"]).hexdigest() == assets[unquote(url).removeprefix("assets/")]
+        assert row["mask_status"] == points[row["object_id"]]["mask_status"]
+        if with_profiles:
+            assert row["Metadata_Nuclei_AreaShape_BoundingBoxMinimum_X"] < row["Metadata_Nuclei_AreaShape_BoundingBoxMaximum_X"]
+            assert row["Metadata_Cells_AreaShape_BoundingBoxMinimum_X"] <= row["Metadata_Nuclei_AreaShape_BoundingBoxMinimum_X"]
+        else:
+            assert all(value is None for name, value in row.items() if "BoundingBox" in name)
+        served += 1
+    assert served == entry["images"]
+    for row in data["embeddings/cells_umap_by_cancer_group"].to_pylist():
+        assert (row["umap_1"], row["umap_2"]) == (points[row["object_id"]]["x"], points[row["object_id"]]["y"])
+    for path in bundle.iterdir():
+        (tmp_path / path.name).symlink_to(path, target_is_directory=path.is_dir())
+    page = browser.new_page(viewport={"width": 1440, "height": 900}, accept_downloads=True)
+    page.goto(origin + "/", wait_until="load")
+    expect(page.locator("#example-warehouse-link")).to_be_visible()
+    note = "images, outlines, profiles" if with_profiles else "images, outlines"
+    expect(page.locator("#example-warehouse-note")).to_have_text(re.compile(rf" · {note}$"))
+    with page.expect_download() as download:
+        page.locator("#example-warehouse-link").click()
+    assert hashlib.sha256(Path(download.value.path()).read_bytes()).hexdigest() == entry["sha256"]
+    page.close()

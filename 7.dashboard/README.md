@@ -46,6 +46,10 @@ any combination for **both** the hover preview and pinned image. Every selection
 including all five, is tinted and additively mixed from the original grayscale
 JPEGs in the browser; it does not switch to a precomputed composite. Color swatches
 show the fixed display mapping. Unchecking everything shows a clear placeholder.
+
+The header's **Download example data warehouse** button saves a small ZIP of the
+warehouse layout (see below), so a visitor can see the planned structure
+and try the data without fetching the whole pilot.
 The inspector also shows the selected channels' individual grayscale crops.
 The **Segmentation** row controls the saved CellProfiler overlays on the hover
 and pinned channel mixes. Use the color-labeled checkboxes to show cyan nuclei
@@ -147,6 +151,56 @@ silently dropping cells or channels.
 The manifest records file basenames and hashes, not private input-directory
 paths. The page identifies the plate, run, scope and input hashes. All data
 and image paths are relative to the page, so the whole bundle can move intact.
+
+## Example data warehouse download
+
+Every complete build also writes `data/pccma-example-warehouse.zip` (a few MB
+for the pilot) and the header button links to it. It is a small, real warehouse
+laid out like the
+[Cytomining Warehouse Specification](https://github.com/WayScience/iceberg-bioimage/blob/main/docs/src/warehouse-spec.md)
+(version 0.1.0, as vendored by cp-anywhere): a table `<namespace>.<table>` lives
+in `<namespace>/<table>/part-0000.parquet`. Inside the single
+`pccma-example-warehouse/` when built from a pin that includes both profile inputs:
+
+    images/image_crops/                                     role image_crops
+    images/cell_segmentations/                              role annotations
+    embeddings/cells_umap_by_cancer_group/                  role embeddings
+    profiles/cellprofiler_single_cell_normalized/           role profiles
+    profiles/morphem_single_cell_normalized/                role profiles
+    README.md
+
+There is no JSON in the warehouse. Each Parquet file carries `table_name`,
+`role`, `join_keys` and `warehouse_spec_version` in its own schema metadata (the
+two profile tables also name their source file and its SHA-256). The
+specification does ask for a `warehouse_manifest.json` at the root; this sample
+omits it on purpose, so a validator that requires one (such as cp-anywhere's
+`validate_warehouse`) will not accept the folder as is.
+
+The JPEGs are **inside** the Parquet. `images.image_crops` has one row per cell
+with the six display images in binary columns (`composite_jpeg`, `DNA_jpeg`,
+`ER_jpeg`, `RNA_jpeg`, `AGP_jpeg`, `Mito_jpeg`). `images.cell_segmentations` has
+the saved-outline image (`segmentation_jpeg`; blue plane nuclei, red plane
+cells), `mask_status`, the nucleus center in crop pixels and CellProfiler's
+nucleus and cell bounding boxes. The two `profiles.*` tables are the normalized
+single-cell profiles with every feature (CellProfiler, and MorphEm's 1,920
+features) for just the sample cells, minus the `Image_*` columns that hold
+original TIFF names and absolute paths. Every table carries `dataset_id`,
+`image_id` (the field of view) and `object_id` (the cell), which are unique per
+row and are the join keys. The sample is two cells per cell line (cells with
+both saved outlines first, then by cell ID); the images are the same bytes the
+page serves.
+
+The public pilot currently omits the two profile tables and leaves the bounding
+boxes empty because its pinned archive contains no profile rows. To include
+them, `pages.py package` reads the plate's two normalized profile files and
+archives only the sample cells' rows (see `DEPLOYMENT.md`). The page never
+embeds the profile rows, and the build uses only the pinned archive. Source
+TIFFs are not part of the warehouse, so there are no `images.image_assets` or
+`images.source_images` tables. Bulk and feature-selected profiles are not included; the README
+inside the ZIP says so. The archive has fixed timestamps and member order, is
+read back and compared after it is written, must stay under 25 MB, and counts
+toward the 950 MB site budget. Diagnostic (coordinate-only) builds omit it and
+the button stays hidden.
 
 ## Pilot DuckDB catalog
 

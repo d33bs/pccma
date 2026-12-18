@@ -4,9 +4,11 @@ import gzip
 import hashlib
 from io import BytesIO
 from pathlib import Path
+import zipfile
 
 import duckdb
 import pandas as pd
+import pyarrow.parquet as pq
 from PIL import Image, ImageDraw
 from playwright.sync_api import expect
 
@@ -54,6 +56,18 @@ def test_pages_round_trip_catalogs_mask_asset_and_marker(pilot, tmp_path):  # no
     with duckdb.connect(str(output / "data/pilot.duckdb"), read_only=True) as db:
         assert db.execute("SELECT crop_center_x, crop_center_y, mask_status FROM cells").fetchone() == (13.25, 13.5, "both")
         assert db.execute("SELECT path FROM image_assets WHERE channel = 'segmentation'").fetchone() == (relative,)
+    with zipfile.ZipFile(output / result["example_warehouse"]["path"]) as example:
+        root = "pccma-example-warehouse/"
+        assert not [name for name in example.namelist() if name.endswith(".jpg")]
+        segmentations = pq.read_table(BytesIO(example.read(root + "images/cell_segmentations/part-0000.parquet")))
+        assert segmentations.num_rows == 1
+        row = segmentations.to_pylist()[0]
+        assert row["segmentation_jpeg"] == (output / relative).read_bytes()
+        assert (row["mask_status"], row["crop_center_x"], row["crop_center_y"]) == ("both", 13.25, 13.5)
+        crops = pq.read_table(BytesIO(example.read(root + "images/image_crops/part-0000.parquet")))
+        assert "segmentation_jpeg" not in crops.column_names, "outlines are stored once, in their own table"
+        assert "`images.cell_segmentations.segmentation_jpeg`" in example.read(root + "README.md").decode()
+    assert result["example_warehouse"]["images"] == 7
 
 
 def test_mask_and_center_toggle_in_hover_and_pin(browser, origin, site, tmp_path):  # noqa: F811

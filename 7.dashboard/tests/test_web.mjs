@@ -295,6 +295,24 @@ test('page summary states the content from report data and mentions outlines onl
   app.mountDashboard(withMasks.document, withMasks.window);
   assert.match(withMasks.elements.get('page-summary').textContent, /saved CellProfiler segmentation outlines\.$/);
 });
+test('example warehouse download shows only for a bundled archive at the fixed relative path', () => {
+  const entry = { status: 'bundled', path: 'data/pccma-example-warehouse.zip', bytes: 3187797, cells: 26, cell_lines: 13, images: 182, profiles: true };
+  const shown = fixture({ ...reportFixture, example_warehouse: entry });
+  app.mountDashboard(shown.document, shown.window);
+  assert.equal(shown.elements.get('example-warehouse').hidden, false);
+  assert.equal(shown.elements.get('example-warehouse-link').getAttribute('href'), 'data/pccma-example-warehouse.zip');
+  assert.equal(shown.elements.get('example-warehouse-note').textContent,
+    'ZIP, 3.2 MB · 26 cells · images, outlines, profiles');
+  const bare = fixture({ ...reportFixture, example_warehouse: { ...entry, profiles: false } });
+  app.mountDashboard(bare.document, bare.window);
+  assert.equal(bare.elements.get('example-warehouse-note').textContent, 'ZIP, 3.2 MB · 26 cells · images, outlines');
+  for (const example of [undefined, { status: 'omitted', reason: 'diagnostic' }, { ...entry, path: 'https://example.com/x.zip' },
+                         { ...entry, path: '../pccma-example-warehouse.zip' }, { ...entry, bytes: 'many' }]) {
+    const hidden = fixture({ ...reportFixture, example_warehouse: example });
+    app.mountDashboard(hidden.document, hidden.window);
+    assert.equal(hidden.elements.get('example-warehouse').hidden, true, JSON.stringify(example));
+  }
+});
 test('plate header and provenance mention the plate timepoint', () => {
   const f = fixture(reportFixture);
   app.mountDashboard(f.document, f.window);
