@@ -434,6 +434,7 @@ test('wheel zoom anchors the cursor, drag pans without pinning, reset restores g
   const anchored = api.projection.forward(points[0]);
   assert.ok(Math.abs(anchored.x - original.x) < 1e-9 && Math.abs(anchored.y - original.y) < 1e-9);
   assert.notEqual(f.elements.get('zoom-label').textContent, '100%');
+  f.elements.get('move-plot').emit('click');
   canvas.emit('pointerdown', { clientX: 200, clientY: 200, pointerId: 1, button: 0 });
   canvas.emit('pointermove', { clientX: 230, clientY: 250, pointerId: 1 });
   canvas.emit('pointerup', { clientX: 230, clientY: 250, pointerId: 1 });

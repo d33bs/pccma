@@ -65,12 +65,13 @@ or click a legend entry to show/hide its points. Keyboard cell navigation
 provides an alternative to precise hovering. Pan/zoom and Reset view help
 inspect crowded regions.
 
-Choose **Lasso select** under the plot and drag a loop around visible points.
-Release to see those cells’ image crops below the plot. The gallery updates when
-channels or segmentation settings change and shows up to 24 crops per page.
-Drawing another loop replaces the selection; **Clear selection** removes it.
-Turn off **Lasso select** to pan or pin again. A lasso does not replace a pinned
-cell, and switching cancer groups clears the lasso selection.
+Drag a loop around visible points to see those cells’ image crops below the
+plot. The gallery updates when channel or segmentation settings change and
+shows up to 24 crops per page. Drawing another loop replaces the selection;
+**Clear selection** removes it. Click **Move plot** below the plot to pan by
+dragging, and click it again to return to lasso selection. Hovering and
+clicking to pin still work in either mode. **Reset view** fits the whole group
+again. Switching cancer groups clears the lasso selection.
 
 ## Complete local pilot
 

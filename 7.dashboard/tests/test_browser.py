@@ -101,14 +101,12 @@ def lasso_rectangle(page, targets, padding=16):
 def test_lasso_shows_selected_crops_and_updates_the_channel_mix(browser, origin, site):
     page = browser.new_page(viewport={"width": 1440, "height": 1100})
     page.goto(origin + "/pccma/report/")
-    lasso = page.get_by_role("button", name="Lasso select", exact=True)
-    expect(lasso).to_be_visible(timeout=2000)
     expect(page.locator("#selection-gallery")).to_be_hidden()
-    lasso.click()
     targets = [pointer_target(page, index) for index in range(2)]
-    lasso_rectangle(page, targets)
+    lasso_rectangle(page, targets)  # no mode button needed
     gallery = page.locator("#selection-gallery")
-    expect(gallery).to_be_visible()
+    expect(gallery).to_be_visible(timeout=2000)
+    assert [pointer_target(page, index) for index in range(2)] == targets
     expect(gallery.get_by_role("status")).to_contain_text("2 cells selected")
     expect(gallery.locator("canvas")).to_have_count(2)
     for name in ("ER", "RNA", "AGP", "Mito"):
@@ -124,15 +122,38 @@ def test_lasso_shows_selected_crops_and_updates_the_channel_mix(browser, origin,
     page.close()
 
 
+def test_move_plot_toggle_pans_and_then_restores_lasso(browser, origin, site):
+    page = browser.new_page(viewport={"width": 1440, "height": 1100})
+    page.goto(origin + "/pccma/report/")
+    mode = page.get_by_role("button", name="Move plot", exact=True)
+    expect(mode).to_have_attribute("aria-pressed", "false", timeout=2000)
+    mode.click()
+    expect(mode).to_have_attribute("aria-pressed", "true")
+    target = pointer_target(page)
+    page.mouse.move(target["x"], target["y"])
+    page.mouse.down()
+    page.mouse.move(target["x"] + 24, target["y"] - 30, steps=4)
+    page.mouse.up()
+    shifted = pointer_target(page)
+    assert shifted["x"] == pytest.approx(target["x"] + 24, abs=1)
+    assert shifted["y"] == pytest.approx(target["y"] - 30, abs=1)
+    gallery = page.locator("#selection-gallery")
+    expect(gallery).to_be_hidden()
+    expect(page.locator("#pin-status")).to_have_text("Unpinned")
+    mode.click()
+    expect(mode).to_have_attribute("aria-pressed", "false")
+    lasso_rectangle(page, [pointer_target(page)])
+    expect(gallery.get_by_role("status")).to_have_text("1 cell selected")
+    page.get_by_role("button", name="Reset view").click()
+    assert pointer_target(page) == target
+    page.close()
+
+
 def test_lasso_respects_legend_filters_and_group_changes_without_replacing_pin(browser, origin, site):
     page = browser.new_page(viewport={"width": 1440, "height": 1100})
     page.goto(origin + "/pccma/report/")
     first, second = [pointer_target(page, index) for index in range(2)]
     page.mouse.click(first["x"], first["y"])
-    lasso = page.get_by_role("button", name="Lasso select", exact=True)
-    lasso.click()
-    expect(lasso).to_have_attribute("aria-pressed", "true")
-    first, second = [pointer_target(page, index) for index in range(2)]
     lasso_rectangle(page, [second])
     gallery = page.locator("#selection-gallery")
     expect(gallery.get_by_role("status")).to_have_text("1 cell selected")

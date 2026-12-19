@@ -326,7 +326,7 @@ def test_real_pilot_lasso_paginates_and_respects_segmentation(real_pilot, browse
     page.goto(origin + "/report/", wait_until="load")
     for channel in ("ER", "RNA", "AGP", "Mito"):
         page.locator(f"#channel-toggle-{channel}").uncheck()
-    page.get_by_role("button", name="Lasso select", exact=True).click()
+    expect(page.get_by_role("button", name="Move plot", exact=True)).to_have_attribute("aria-pressed", "false")
     page.locator("#plot").scroll_into_view_if_needed()
     targets = page.evaluate("""() => {
         const rect = document.getElementById('plot').getBoundingClientRect();
