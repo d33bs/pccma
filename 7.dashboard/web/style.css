@@ -42,4 +42,13 @@
 .channel-mix{position:relative;width:100%;height:100%}
 .segmentation-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .segmentation-overlay circle{fill:#ff3434;filter:drop-shadow(0 0 .75px #0009)}
-.crop-figure.composite canvas,.hover-preview-frame canvas{display:block;width:100%;height:100%}
+.crop-figure.composite canvas,.hover-preview-frame canvas,.selection-images canvas{display:block;width:100%;height:100%}
+.plot-interactions,.selection-header,.selection-pages{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+.plot-interactions p{flex:1 1 175px}
+#lasso-toggle[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.selection-gallery{border-top:1px solid var(--border);padding:14px clamp(12px,2vw,20px)}
+.selection-header{justify-content:space-between}
+.selection-images{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:12px;margin-top:10px}
+.selection-images figcaption{display:block;overflow-wrap:anywhere}
+.selection-images>.crop-placeholder{grid-column:1/-1}
+.selection-pages{margin-top:12px}

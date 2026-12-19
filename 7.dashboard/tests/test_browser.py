@@ -3,6 +3,7 @@
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import re
 from threading import Thread
 
 import pandas as pd
@@ -83,6 +84,68 @@ def pointer_target(page, index=0):
         const rect = document.getElementById('plot').getBoundingClientRect();
         return {id:point.id, x:screen.x+rect.left, y:screen.y+rect.top};
     }""", index)
+
+
+def lasso_rectangle(page, targets, padding=16):
+    left = min(p["x"] for p in targets) - padding
+    right = max(p["x"] for p in targets) + padding
+    top = min(p["y"] for p in targets) - padding
+    bottom = max(p["y"] for p in targets) + padding
+    page.mouse.move(left, top)
+    page.mouse.down()
+    for x, y in [(right, top), (right, bottom), (left, bottom), (left, top)]:
+        page.mouse.move(x, y, steps=4)
+    page.mouse.up()
+
+
+def test_lasso_shows_selected_crops_and_updates_the_channel_mix(browser, origin, site):
+    page = browser.new_page(viewport={"width": 1440, "height": 1100})
+    page.goto(origin + "/pccma/report/")
+    lasso = page.get_by_role("button", name="Lasso select", exact=True)
+    expect(lasso).to_be_visible(timeout=2000)
+    expect(page.locator("#selection-gallery")).to_be_hidden()
+    lasso.click()
+    targets = [pointer_target(page, index) for index in range(2)]
+    lasso_rectangle(page, targets)
+    gallery = page.locator("#selection-gallery")
+    expect(gallery).to_be_visible()
+    expect(gallery.get_by_role("status")).to_contain_text("2 cells selected")
+    expect(gallery.locator("canvas")).to_have_count(2)
+    for name in ("ER", "RNA", "AGP", "Mito"):
+        page.locator(f"#channel-toggle-{name}").uncheck()
+    for target in targets:
+        crop = gallery.get_by_role("img", name=f"DNA crop · {target['id']}", exact=True)
+        expect(crop).to_be_visible()
+        assert crop.evaluate("c => c.getContext('2d').getImageData(0, 0, 1, 1).data[2] > 0")
+    page.locator("#channel-toggle-DNA").uncheck()
+    expect(gallery.get_by_text("Select at least one channel to preview.")).to_have_count(2)
+    gallery.get_by_role("button", name="Clear selection").click()
+    expect(gallery).to_be_hidden()
+    page.close()
+
+
+def test_lasso_respects_legend_filters_and_group_changes_without_replacing_pin(browser, origin, site):
+    page = browser.new_page(viewport={"width": 1440, "height": 1100})
+    page.goto(origin + "/pccma/report/")
+    first, second = [pointer_target(page, index) for index in range(2)]
+    page.mouse.click(first["x"], first["y"])
+    lasso = page.get_by_role("button", name="Lasso select", exact=True)
+    lasso.click()
+    expect(lasso).to_have_attribute("aria-pressed", "true")
+    first, second = [pointer_target(page, index) for index in range(2)]
+    lasso_rectangle(page, [second])
+    gallery = page.locator("#selection-gallery")
+    expect(gallery.get_by_role("status")).to_have_text("1 cell selected")
+    expect(gallery.get_by_role("img", name=re.compile(re.escape(second["id"])))).to_be_visible()
+    expect(page.locator("#cell-id")).to_have_text(first["id"])
+    page.get_by_role("button", name=re.compile(r"^Fixture B, .*toggle visibility$")).click()
+    first = pointer_target(page)
+    lasso_rectangle(page, [first, second])  # the hidden cell is inside the loop, but not selected
+    expect(gallery.get_by_role("status")).to_have_text("1 cell selected")
+    expect(gallery.get_by_role("img", name=re.compile(re.escape(first["id"])))).to_be_visible()
+    page.get_by_role("combobox", name="Cancer group").select_option("Other fixture group")
+    expect(gallery).to_be_hidden()
+    page.close()
 
 
 def test_hover_pin_channels_and_prefix_paths(browser, origin, site):

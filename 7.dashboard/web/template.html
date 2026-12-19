@@ -68,9 +68,15 @@
         <span class="axis-label axis-x" aria-hidden="true">UMAP 1</span><span class="axis-label axis-y" aria-hidden="true">UMAP 2</span>
         <span id="plot-annotation" class="plot-annotation" aria-hidden="true">Independent embedding</span>
       </div>
-      <div class="plot-footer"><p id="plot-help">Hover to preview · click/tap to pin · drag to pan · scroll to zoom · ← / → to select</p><p class="microcopy">One cancer group at a time. Distances between groups are not comparable.</p></div>
+      <div class="plot-footer"><div class="plot-interactions"><button id="lasso-toggle" type="button" aria-pressed="false" aria-controls="selection-gallery">Lasso select</button><p id="plot-help">Hover to preview · click/tap to pin · drag to pan · scroll to zoom · ← / → to select</p></div><p class="microcopy">One cancer group at a time. Distances between groups are not comparable.</p></div>
       <div class="legend-heading"><h3 id="legend-title">Cell lines</h3><span>Click a category to hide or show it</span></div>
       <div id="legend" class="legend" aria-labelledby="legend-title"></div>
+      <section id="selection-gallery" class="selection-gallery" aria-labelledby="selection-title" hidden>
+        <div class="selection-header"><h3 id="selection-title">Selected cell images</h3><button id="clear-selection" type="button">Clear selection</button></div>
+        <p id="selection-count" class="microcopy" role="status"></p>
+        <div id="selection-pages" class="selection-pages" role="group" aria-label="Selected cell image pages" hidden><button id="selection-prev" type="button">Previous page</button><button id="selection-next" type="button">Next page</button></div>
+        <div id="selection-images" class="selection-images"></div>
+      </section>
     </section>
     <aside id="inspector" class="inspector" aria-labelledby="inspector-title">
       <div class="inspector-heading"><div><p class="eyebrow">Cell inspector</p><h2 id="inspector-title">Point preview</h2></div><span id="pin-status" class="badge">Unpinned</span></div>

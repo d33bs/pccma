@@ -42,7 +42,7 @@ hours; the provenance
 panel at the bottom repeats it alongside the other source metadata. Choose a
 cancer group and hover a point to preview its crop beside the pointer, kept
 inside the browser window. The five channel checkboxes above the plot select
-any combination for **both** the hover preview and pinned image. Every selection,
+any combination for the hover preview, pinned image, and selected-cell gallery. Every selection,
 including all five, is tinted and additively mixed from the original grayscale
 JPEGs in the browser; it does not switch to a precomputed composite. Color swatches
 show the fixed display mapping. Unchecking everything shows a clear placeholder.
@@ -51,8 +51,8 @@ The header's **Download example data warehouse** button saves a small ZIP of the
 warehouse layout (see below), so a visitor can see the planned structure
 and try the data without fetching the whole pilot.
 The inspector also shows the selected channels' individual grayscale crops.
-The **Segmentation** row controls the saved CellProfiler overlays on the hover
-and pinned channel mixes. Use the color-labeled checkboxes to show cyan nuclei
+The **Segmentation** row controls the saved CellProfiler overlays on the hover,
+pinned, and gallery channel mixes. Use the color-labeled checkboxes to show cyan nuclei
 outlines, orange cell outlines, or the red dot at the selected nucleus center.
 The **show** checkbox hides or restores all selected layers without resetting
 the individual choices. Neighboring outlines stay visible; the dot does not
@@ -64,6 +64,13 @@ well, field, cell/nucleus identifiers and channel crops. Change point colors
 or click a legend entry to show/hide its points. Keyboard cell navigation
 provides an alternative to precise hovering. Pan/zoom and Reset view help
 inspect crowded regions.
+
+Choose **Lasso select** under the plot and drag a loop around visible points.
+Release to see those cells’ image crops below the plot. The gallery updates when
+channels or segmentation settings change and shows up to 24 crops per page.
+Drawing another loop replaces the selection; **Clear selection** removes it.
+Turn off **Lasso select** to pan or pin again. A lasso does not replace a pinned
+cell, and switching cancer groups clears the lasso selection.
 
 ## Complete local pilot
 

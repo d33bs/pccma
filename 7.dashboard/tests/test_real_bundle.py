@@ -316,6 +316,50 @@ def test_real_pilot_mixes_grayscale_for_hover_and_pin_and_serves_catalog(
 
 
 
+def test_real_pilot_lasso_paginates_and_respects_segmentation(real_pilot, browser, origin, tmp_path):  # noqa: F811
+    from test_browser import lasso_rectangle
+    from test_channel_mix import expected_pixel, wait_mix
+
+    bundle, payload, _manifest = real_pilot
+    (tmp_path / "report").symlink_to(bundle, target_is_directory=True)
+    page = browser.new_page(viewport={"width": 1600, "height": 1400})
+    page.goto(origin + "/report/", wait_until="load")
+    for channel in ("ER", "RNA", "AGP", "Mito"):
+        page.locator(f"#channel-toggle-{channel}").uncheck()
+    page.get_by_role("button", name="Lasso select", exact=True).click()
+    page.locator("#plot").scroll_into_view_if_needed()
+    targets = page.evaluate("""() => {
+        const rect = document.getElementById('plot').getBoundingClientRect();
+        return dashboard.visiblePoints.map(point => {
+            const p = dashboard.projection.forward(point);
+            return {id: point.id, x: p.x + rect.left, y: p.y + rect.top};
+        });
+    }""")
+    assert len(targets) > 48
+    lasso_rectangle(page, targets, padding=8)
+    gallery = page.locator("#selection-gallery")
+    expect(gallery.get_by_role("status")).to_have_text(f"{len(targets):,} cells selected · showing 1–24")
+    expect(gallery.locator("canvas")).to_have_count(24)
+    first = f"DNA crop · {targets[0]['id']}"
+    expect(gallery.get_by_role("img", name=first)).to_have_attribute("aria-label", re.compile("nucleus center"))
+    assert gallery.locator(".segmentation-overlay circle").count() == 24
+    page.locator("#segmentation-toggle").uncheck()
+    expect(gallery.get_by_role("img", name=first, exact=True)).to_be_visible()
+    expect(gallery.locator(".segmentation-overlay")).to_have_count(0)
+    points = {point["id"]: point for point in payload["points"]}
+    point = points[targets[0]["id"]]
+    actual = wait_mix(page, "#selection-images figure:first-child canvas", point, ["DNA"])
+    expected = expected_pixel(bundle, point, ["DNA"])
+    assert all(abs(a - b) <= 1 for a, b in zip(actual, expected))
+    gallery.get_by_role("button", name="Next page").click()
+    expect(gallery.get_by_role("status")).to_contain_text("showing 25–48")
+    expect(gallery.get_by_role("img", name=first, exact=True)).to_have_count(0)
+    expect(gallery.get_by_role("img", name=f"DNA crop · {targets[24]['id']}", exact=True)).to_be_visible()
+    gallery.get_by_role("button", name="Previous page").click()
+    expect(gallery.get_by_role("img", name=first, exact=True)).to_be_visible()
+    page.close()
+
+
 def test_real_pilot_example_warehouse_is_a_small_json_free_warehouse(real_pilot, browser, origin, tmp_path):  # noqa: F811
     import io
     import zipfile

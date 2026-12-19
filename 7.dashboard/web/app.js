@@ -41,6 +41,15 @@
     }
     return best;
   }
+  // Even/odd ray crossing matches the fill of the drawn lasso, including concave loops.
+  function insideLasso({ x, y }, polygon) {
+    let inside = false;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      const a = polygon[i], b = polygon[j];
+      if ((a.y > y) !== (b.y > y) && x < a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y)) inside = !inside;
+    }
+    return inside;
+  }
   function createState(points) {
     return { group: points[0]?.group ?? '', colorBy: 'line', hidden: new Set(), selectedId: null, hoveredId: null };
   }
@@ -261,6 +270,11 @@
     let view = { zoom: 1, panX: 0, panY: 0 };
     let width = 800, height = 600, colors = new Map(), drag = null, lastInspectorKey = null;
     const canvas = $('plot');
+    const lassoToggle = $('lasso-toggle'), gallery = $('selection-gallery');
+    const galleryPageSize = 24;
+    let lassoMode = false, selectedRegion = null, selectedIds = new Set(), galleryPage = 0;
+    const panHelp = $('plot-help').textContent;
+    const plotContains = ({ x, y }) => x >= 36 && x <= width - 19 && y >= 20 && y <= height - 40;
     // Software-backed canvas also avoids a verified Chromium compositor blank
     // after viewport changes; the small point clouds do not need GPU backing.
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -343,12 +357,24 @@
         ctx.fillText(projection.inverse({ x: width / 2, y }).y.toFixed(1), 7, y - 4);
       }
       ctx.save(); ctx.beginPath(); ctx.rect(36, 20, Math.max(1, width - 55), Math.max(1, height - 60)); ctx.clip();
+      const loop = drag?.path ?? selectedRegion?.map(projection.forward);
+      if (loop?.length > 1) {
+        ctx.beginPath(); ctx.moveTo(loop[0].x, loop[0].y);
+        for (const { x, y } of loop.slice(1)) ctx.lineTo(x, y);
+        ctx.closePath();
+        ctx.fillStyle = '#78c6bc25'; ctx.fill('evenodd');
+        ctx.strokeStyle = '#86dbce'; ctx.lineWidth = 1.5; ctx.stroke();
+      }
       ctx.globalAlpha = 0.83;
       for (const point of visible) {
         const screen = projection.forward(point);
         if (screen.x < 30 || screen.x > width || screen.y < 15 || screen.y > height - 35) continue;
         ctx.fillStyle = colors.get(category(point, state.colorBy)) || palette[0];
         ctx.beginPath(); ctx.arc(screen.x, screen.y, 2.6, 0, Math.PI * 2); ctx.fill();
+        if (selectedIds.has(point.id)) {
+          ctx.strokeStyle = '#86dbce'; ctx.lineWidth = 1.2;
+          ctx.beginPath(); ctx.arc(screen.x, screen.y, 4.5, 0, Math.PI * 2); ctx.stroke();
+        }
       }
       ctx.globalAlpha = 1;
       for (const [id, color, radius] of [[state.hoveredId, '#86dbce', 6], [state.selectedId, '#ffffff', 8]]) {
@@ -477,6 +503,39 @@
         createImageSlot(document, frame)(point.images?.[channel], channel + ' crop · ' + point.id);
       }
     }
+    function renderGallery() {
+      gallery.hidden = selectedRegion === null;
+      const images = $('selection-images');
+      images.replaceChildren();
+      if (gallery.hidden) return;
+      const total = selectedIds.size;
+      const start = galleryPage * galleryPageSize;
+      const end = Math.min(start + galleryPageSize, total);
+      $('selection-count').textContent = `${number(total)} ${total === 1 ? 'cell' : 'cells'} selected`
+        + (total > galleryPageSize ? ` · showing ${number(start + 1)}–${number(end)}` : '');
+      $('selection-pages').hidden = !bundled || total <= galleryPageSize;
+      $('selection-prev').disabled = start === 0;
+      $('selection-next').disabled = end >= total;
+      if (!total || !bundled) {
+        images.append(element('p', total ? 'Crop images are unavailable in this report.' : 'No visible cells in this area. Draw another loop.', 'crop-placeholder'));
+        return;
+      }
+      const chosen = selectedChannels(), segmentation = selectedSegmentation();
+      const label = channelLabel(chosen);
+      for (const id of [...selectedIds].slice(start, end)) {
+        const point = byId.get(id);
+        const figure = element('figure', undefined, 'crop-figure');
+        const caption = element('figcaption', `${point.line} · ${point.well} / ${point.site}`);
+        caption.title = id;
+        const frame = element('div', undefined, 'image-frame');
+        figure.append(caption, frame); images.append(figure);
+        createChannelMixSlot(document, frame, loadChannelImage)(mixDescriptor(point, chosen, segmentation), `${label} crop · ${id}`);
+      }
+    }
+    function clearSelection() {
+      selectedRegion = null; selectedIds.clear(); galleryPage = 0;
+      renderGallery();
+    }
     function refreshFilters() {
       visible = filterPoints(points, state.group, state.colorBy, state.hidden);
       $('group-title').textContent = state.group || 'UMAP';
@@ -484,6 +543,14 @@
       $('plot-count').textContent = number(visible.length) + ' / ' + number(total) + ' group cells · ' + number(points.length) + ' on plate';
       $('empty-state').hidden = visible.length > 0;
       $('empty-state').textContent = !points.length ? 'No cells are present in this report.' : 'No visible cells in this group. Click a legend category to show cells, or choose another group.';
+      lassoToggle.disabled = !visible.length;
+      if (!visible.length && lassoMode) setLassoMode(false);
+      if (selectedRegion !== null) {
+        const remaining = new Set(visible.filter(point => selectedIds.has(point.id)).map(point => point.id));
+        if (remaining.size !== selectedIds.size) {
+          selectedIds = remaining; galleryPage = 0; renderGallery();
+        }
+      }
       renderLegend(); renderInspector(true); draw();
     }
     function dispatch(action) {
@@ -491,7 +558,21 @@
       if (['group', 'color', 'toggle'].includes(action.type)) refreshFilters();
       else { renderInspector(); draw(); }
     }
+    function stopDrag() {
+      const id = drag?.id;
+      drag = null;
+      canvas.style.cursor = 'crosshair';
+      if (id != null && canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
+    }
+    function setLassoMode(enabled) {
+      stopDrag();
+      lassoMode = enabled;
+      lassoToggle.setAttribute('aria-pressed', String(enabled));
+      $('plot-help').textContent = enabled ? 'Drag around cells to show their images below. Turn off lasso to pan or pin.' : panHelp;
+      dispatch({ type: 'hover', id: null });
+    }
     function resize() {
+      if (drag?.path) stopDrag();
       const rect = canvas.getBoundingClientRect();
       width = Math.max(100, rect.width); height = Math.max(100, rect.height);
       const ratio = window.devicePixelRatio || 1;
@@ -503,17 +584,23 @@
       return { x: (event.clientX - rect.left) * width / rect.width, y: (event.clientY - rect.top) * height / rect.height };
     }
     function zoom(factor, anchor = { x: width / 2, y: height / 2 }) {
+      if (drag?.path) return;
       const nextZoom = Math.max(0.5, Math.min(20, view.zoom * factor));
       const ratio = nextZoom / view.zoom;
       view.panX = anchor.x - width / 2 - (anchor.x - width / 2 - view.panX) * ratio;
       view.panY = anchor.y - height / 2 - (anchor.y - height / 2 - view.panY) * ratio;
       view.zoom = nextZoom; draw();
     }
-    function reset() { view = { zoom: 1, panX: 0, panY: 0 }; draw(); }
-    groupSelect.addEventListener('change', () => { reset(); dispatch({ type: 'group', value: groupSelect.value }); });
+    function reset() { stopDrag(); view = { zoom: 1, panX: 0, panY: 0 }; draw(); }
+    groupSelect.addEventListener('change', () => { clearSelection(); reset(); dispatch({ type: 'group', value: groupSelect.value }); });
+    lassoToggle.addEventListener('click', () => setLassoMode(!lassoMode));
+    $('clear-selection').addEventListener('click', () => { clearSelection(); draw(); lassoToggle.focus(); });
+    $('selection-prev').addEventListener('click', () => { galleryPage--; renderGallery(); });
+    $('selection-next').addEventListener('click', () => { galleryPage++; renderGallery(); });
     $('color-select').addEventListener('change', () => dispatch({ type: 'color', value: $('color-select').value }));
     const onImageControlsChange = () => {
       renderInspector(true);
+      if (!gallery.hidden) renderGallery();
       if (hoverPreviewKey !== null) updateHoverContent(byId.get(state.hoveredId));
     };
     for (const name of channels) {
@@ -529,17 +616,24 @@
     $('reset-view').addEventListener('click', reset);
     canvas.addEventListener('wheel', event => { event.preventDefault(); zoom(Math.exp(-Math.max(-100, Math.min(100, event.deltaY)) * 0.002), position(event)); }, { passive: false });
     canvas.addEventListener('pointerdown', event => {
-      if (event.button !== undefined && event.button !== 0) return;
+      if (drag || (event.button !== undefined && event.button !== 0)) return;
       const at = position(event);
-      drag = { id: event.pointerId, start: at, panX: view.panX, panY: view.panY, moved: false };
+      drag = lassoMode ? { id: event.pointerId, path: [at] }
+        : { id: event.pointerId, start: at, panX: view.panX, panY: view.panY, moved: false };
       canvas.setPointerCapture(event.pointerId); canvas.focus({ preventScroll: true });
     });
     canvas.addEventListener('pointermove', event => {
       const at = position(event);
       if (drag) {
+        if (drag.id !== event.pointerId) return;
+        if (drag.path) {
+          const last = drag.path[drag.path.length - 1];
+          if (Math.hypot(at.x - last.x, at.y - last.y) >= 3) { drag.path.push(at); draw(); }
+          return;
+        }
         if (Math.hypot(at.x - drag.start.x, at.y - drag.start.y) > 4) drag.moved = true;
         if (drag.moved) { view.panX = drag.panX + at.x - drag.start.x; view.panY = drag.panY + at.y - drag.start.y; canvas.style.cursor = 'grabbing'; draw(); }
-      } else if (event.pointerType !== 'touch') {
+      } else if (!lassoMode && event.pointerType !== 'touch') {
         const point = nearestPoint(visible, at, projection, 10);
         if ((point?.id ?? null) !== state.hoveredId) dispatch({ type: 'hover', id: point?.id });
         canvas.style.cursor = point ? 'pointer' : 'crosshair';
@@ -548,17 +642,40 @@
     });
     canvas.addEventListener('pointerup', event => {
       if (!drag || drag.id !== event.pointerId) return;
-      if (!drag.moved) {
-        const point = nearestPoint(visible, position(event), projection, event.pointerType === 'touch' ? 18 : 10);
+      const at = position(event);
+      const { path, moved } = drag;
+      stopDrag();
+      if (path) {
+        if (path.length >= 3) {
+          path.push(at);
+          selectedRegion = path.map(projection.inverse);
+          selectedIds = new Set(visible.filter(point => plotContains(projection.forward(point))
+            && insideLasso(point, selectedRegion)).map(point => point.id));
+          galleryPage = 0;
+          renderGallery();
+        }
+        draw();
+      } else if (!moved) {
+        const point = nearestPoint(visible, at, projection, event.pointerType === 'touch' ? 18 : 10);
         if (point) dispatch({ type: 'pin', id: point.id });
       }
-      drag = null; canvas.style.cursor = 'crosshair'; canvas.releasePointerCapture(event.pointerId);
     });
-    canvas.addEventListener('pointercancel', () => { drag = null; canvas.style.cursor = 'crosshair'; });
+    function cancelPointer(event) {
+      if (!drag || drag.id !== event.pointerId) return;
+      stopDrag(); draw();
+    }
+    canvas.addEventListener('pointercancel', cancelPointer);
+    canvas.addEventListener('lostpointercapture', cancelPointer);
     canvas.addEventListener('pointerleave', () => { if (!drag) dispatch({ type: 'hover', id: null }); });
     canvas.addEventListener('keydown', event => {
       if (['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'].includes(event.key)) { event.preventDefault(); dispatch({ type: 'step', direction: ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1 }); }
-      if (event.key === 'Escape') { event.preventDefault(); dispatch({ type: 'unpin' }); }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (drag?.path) { stopDrag(); draw(); }
+        else if (selectedRegion !== null) { clearSelection(); draw(); }
+        else if (lassoMode) setLassoMode(false);
+        else dispatch({ type: 'unpin' });
+      }
       if (event.key === '+' || event.key === '=') { event.preventDefault(); zoom(1.3); }
       if (event.key === '-') { event.preventDefault(); zoom(1 / 1.3); }
       if (event.key === '0') reset();
